@@ -4,14 +4,16 @@ WeCode Online Judge - 后端服务
 - 首次启动配置向导
 - 扫描 problems/Qxxxx/ 目录作为题库
 - data/ 目录存放用户、提交、标签、令牌
-- 判题：编译运行 C++/Python，遍历 testcases/*.in/*.out
+- 判题：编译运行 C++/Python，遍历 testcases/*.in/*.out；轻量沙箱限制内存 / 进程数 / 输出 / 时间
 - 静态文件服务：白名单方式伺服 index.html / css / js / assets
 - 认证：HttpOnly Cookie 会话令牌
 - 密码：PBKDF2-SHA256 加盐哈希（旧明文自动迁移）
 - CSRF：SameSite=Lax + Origin 校验
 - 并发：全局锁保护 JSON 读写
 - 日志：判题结果写入 logs/judge.log
-仅使用 Python 标准库。
+- 监控：GET /admin/monitor 返回 CPU/内存/磁盘/网络/GPU、判题队列、在线状态与动态
+仅使用 Python 标准库（装有 psutil 时自动优先使用）。GPU 支持 NVIDIA（nvidia-smi）、
+Windows 通用采集（CIM 性能计数器，AMD / Intel / NVIDIA 均可）与 Linux sysfs（AMD）。
 
 This Source Code Form is subject to the terms of the Mozilla Public
 License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -25,12 +27,14 @@ import json
 import copy
 import time
 import re
+import base64
 import signal
 import hashlib
 import threading
 import subprocess
 import tempfile
 import shutil
+import platform
 import datetime
 import secrets
 import socket
@@ -79,7 +83,82 @@ RATE_LOCK = threading.Lock()
 RATE_BUCKETS = {}
 
 # 限制同时进行的判题数量，避免并发编译/运行把 CPU 打满、拖慢整体服务
-JUDGE_SEMAPHORE = threading.BoundedSemaphore(2)
+JUDGE_CONCURRENCY = 2
+
+
+class JudgeQueue:
+    """判题并发闸门。
+
+    除了限制同时判题数量，还把“谁在判、判什么、跑了多久、谁在排队”
+    暴露出来，供 /admin/monitor 做实时展示。
+    """
+
+    def __init__(self, limit):
+        self.limit = max(1, int(limit))
+        self._cond = threading.Condition()
+        self._running = {}
+        self._waiting = []
+        self._waiting_jobs = {}
+        self._seq = 0
+
+    def enter(self, info):
+        job_id = None
+        with self._cond:
+            self._seq += 1
+            job_id = self._seq
+            entry = dict(info or {})
+            entry['id'] = job_id
+            entry['queuedAt'] = time.time()
+            entry['startedAt'] = None
+            self._waiting_jobs[job_id] = entry
+            self._waiting.append(job_id)
+            while len(self._running) >= self.limit or self._waiting[0] != job_id:
+                self._cond.wait()
+            self._waiting.pop(0)
+            self._waiting_jobs.pop(job_id, None)
+            entry['startedAt'] = time.time()
+            self._running[job_id] = entry
+        return job_id
+
+    def leave(self, job_id):
+        with self._cond:
+            self._running.pop(job_id, None)
+            self._waiting_jobs.pop(job_id, None)
+            try:
+                self._waiting.remove(job_id)
+            except ValueError:
+                pass
+            self._cond.notify_all()
+
+    def snapshot(self):
+        with self._cond:
+            now = time.time()
+            running = []
+            for job in self._running.values():
+                item = {k: v for k, v in job.items()
+                        if k not in ('queuedAt', 'startedAt')}
+                started = job.get('startedAt') or now
+                item['startedAt'] = round(started, 3)
+                item['elapsed'] = round(max(0.0, now - started), 1)
+                running.append(item)
+            waiting = []
+            for jid in self._waiting:
+                job = self._waiting_jobs.get(jid)
+                if not job:
+                    continue
+                item = {k: v for k, v in job.items()
+                        if k not in ('startedAt',)}
+                item['queuedAt'] = round(job.get('queuedAt') or now, 3)
+                waiting.append(item)
+            return {
+                'concurrency': self.limit,
+                'running': running,
+                'waiting': len(waiting),
+                'waitingJobs': waiting,
+            }
+
+
+JUDGE_QUEUE = JudgeQueue(JUDGE_CONCURRENCY)
 
 config = {}
 GPP_PATH = None
@@ -327,31 +406,119 @@ def revoke_token(token):
 # ============================================================
 # 3. g++ / Python 自动探测
 # ============================================================
-def find_gpp():
-    for path in os.environ.get('PATH', '').split(os.pathsep):
-        p = os.path.join(path, 'g++.exe')
-        if os.path.exists(p):
-            return p
-    candidates = [
-        r"C:\Program Files (x86)\Dev-Cpp\MinGW32\bin\g++.exe",
-        r"C:\Program Files\Dev-Cpp\MinGW32\bin\g++.exe",
-        r"D:\Program Files (x86)\Dev-Cpp\MinGW32\bin\g++.exe",
-        r"D:\Program Files\Dev-Cpp\MinGW32\bin\g++.exe",
-    ]
-    for c in candidates:
-        if os.path.exists(c):
-            return c
+def _gpp_probe(path):
+    """探测 g++ 版本与目标架构：返回 ((major, minor, patch), is_64bit)。"""
+    if not path or not os.path.exists(path):
+        return (), False
+    flags = 0x08000000 if os.name == 'nt' else 0
+    ver = ''
+    mach = ''
     try:
-        import winreg
-        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
-                             r"SOFTWARE\WOW6432Node\Dev-Cpp")
-        install_dir = winreg.QueryValueEx(key, "Install_Dir")[0]
-        p = os.path.join(install_dir, "MinGW32", "bin", "g++.exe")
-        if os.path.exists(p):
-            return p
+        r = subprocess.run([path, '-dumpversion'], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=3,
+                           creationflags=flags)
+        if r.returncode == 0:
+            ver = (r.stdout or b'').decode('utf-8', errors='replace').strip()
     except Exception:
         pass
-    return None
+    try:
+        r = subprocess.run([path, '-dumpmachine'], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=3,
+                           creationflags=flags)
+        if r.returncode == 0:
+            mach = (r.stdout or b'').decode('utf-8', errors='replace').strip().lower()
+    except Exception:
+        pass
+    m = re.search(r'(\d+)(?:\.(\d+))?(?:\.(\d+))?', ver)
+    ver_tuple = tuple(int(x) for x in m.groups() if x is not None) if m else ()
+    is64 = ('64' in mach or 'x86_64' in mach) and 'i686' not in mach and 'i386' not in mach
+    return ver_tuple, is64
+
+
+def _gpp_supports_std(path, flag):
+    """实际编译一个空程序，确认此 g++ 是否认识该标准参数。"""
+    if not path or not os.path.exists(path):
+        return False
+    flags = 0x08000000 if os.name == 'nt' else 0
+    try:
+        r = subprocess.run(
+            [path, '-x', 'c++', '-', '-fsyntax-only', flag],
+            input=b'int main(){return 0;}\n',
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            creationflags=flags,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _gpp_candidates():
+    """收集 PATH、Dev-Cpp 注册表安装目录以及常见目录下的全部 g++。"""
+    exe = 'g++.exe' if os.name == 'nt' else 'g++'
+    raw = []
+    for path in os.environ.get('PATH', '').split(os.pathsep):
+        if path:
+            raw.append(os.path.join(path, exe))
+
+    roots = []
+    try:
+        import winreg
+        for sub in (r"SOFTWARE\Dev-Cpp", r"SOFTWARE\WOW6432Node\Dev-Cpp"):
+            try:
+                key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, sub)
+                try:
+                    install_dir = winreg.QueryValueEx(key, "Install_Dir")[0]
+                    if install_dir:
+                        roots.append(install_dir)
+                finally:
+                    winreg.CloseKey(key)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    for drive in ('C:', 'D:', 'E:', 'F:'):
+        roots.append(os.path.join(drive + os.sep, 'Program Files (x86)', 'Dev-Cpp'))
+        roots.append(os.path.join(drive + os.sep, 'Program Files', 'Dev-Cpp'))
+
+    for root in roots:
+        if not root:
+            continue
+        raw.append(os.path.join(root, 'bin', exe))
+        try:
+            for name in os.listdir(root):
+                raw.append(os.path.join(root, name, 'bin', exe))
+        except OSError:
+            pass
+
+    seen = set()
+    out = []
+    for path in raw:
+        try:
+            key = os.path.normcase(os.path.normpath(path))
+        except Exception:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        if os.path.isfile(path):
+            out.append(path)
+    return out
+
+
+def find_gpp():
+    """从所有候选里挑版本最高、同版本优先 64 位的 g++。"""
+    best = None
+    best_key = None
+    for path in _gpp_candidates():
+        ver, is64 = _gpp_probe(path)
+        # 版本高优先；同版本 64 位优先；探测失败的排最后兜底
+        key = (ver if ver else (0,), 1 if is64 else 0)
+        if best is None or key > best_key:
+            best, best_key = path, key
+    return best
 
 
 def find_python():
@@ -613,6 +780,146 @@ class OutputLimitExceeded(Exception):
     pass
 
 
+class MemoryLimitExceeded(Exception):
+    pass
+
+
+# 默认沙箱上限：单测试点 256 MB、最多 8 个进程（可在 config.json 用 sandboxMemoryMB 覆盖）
+SANDBOX_MEMORY_LIMIT_MB = 256
+SANDBOX_PROCESS_LIMIT = 8
+
+
+def _sandbox_memory_limit():
+    mb = SANDBOX_MEMORY_LIMIT_MB
+    try:
+        if isinstance(config, dict):
+            raw = config.get('sandboxMemoryMB')
+            if raw:
+                mb = max(64, min(2048, int(raw)))
+    except Exception:
+        pass
+    return mb * 1024 * 1024
+
+
+# -------- Windows Job Object：内存 / 进程数 / CPU 时间硬限制，关闭即清理 --------
+if os.name == 'nt':
+    import ctypes as _ctypes
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(_ctypes.Structure):
+        _fields_ = [
+            ('PerProcessUserTimeLimit', _ctypes.c_int64),
+            ('PerJobUserTimeLimit', _ctypes.c_int64),
+            ('LimitFlags', _ctypes.c_uint32),
+            ('MinimumWorkingSetSize', _ctypes.c_size_t),
+            ('MaximumWorkingSetSize', _ctypes.c_size_t),
+            ('ActiveProcessLimit', _ctypes.c_uint32),
+            ('Affinity', _ctypes.c_size_t),
+            ('PriorityClass', _ctypes.c_uint32),
+            ('SchedulingClass', _ctypes.c_uint32),
+        ]
+
+    class _IO_COUNTERS(_ctypes.Structure):
+        _fields_ = [
+            ('ReadOperationCount', _ctypes.c_ulonglong),
+            ('WriteOperationCount', _ctypes.c_ulonglong),
+            ('OtherOperationCount', _ctypes.c_ulonglong),
+            ('ReadTransferCount', _ctypes.c_ulonglong),
+            ('WriteTransferCount', _ctypes.c_ulonglong),
+            ('OtherTransferCount', _ctypes.c_ulonglong),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(_ctypes.Structure):
+        _fields_ = [
+            ('BasicLimitInformation', _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ('IoInfo', _IO_COUNTERS),
+            ('ProcessMemoryLimit', _ctypes.c_size_t),
+            ('JobMemoryLimit', _ctypes.c_size_t),
+            ('PeakProcessMemoryUsed', _ctypes.c_size_t),
+            ('PeakJobMemoryUsed', _ctypes.c_size_t),
+        ]
+
+    _k32 = _ctypes.WinDLL('kernel32', use_last_error=True)
+    _k32.CreateJobObjectW.argtypes = [_ctypes.c_void_p, _ctypes.c_wchar_p]
+    _k32.CreateJobObjectW.restype = _ctypes.c_void_p
+    _k32.SetInformationJobObject.argtypes = [
+        _ctypes.c_void_p, _ctypes.c_int, _ctypes.c_void_p, _ctypes.c_uint32]
+    _k32.SetInformationJobObject.restype = _ctypes.c_bool
+    _k32.QueryInformationJobObject.argtypes = [
+        _ctypes.c_void_p, _ctypes.c_int, _ctypes.c_void_p, _ctypes.c_uint32,
+        _ctypes.POINTER(_ctypes.c_uint32)]
+    _k32.QueryInformationJobObject.restype = _ctypes.c_bool
+    _k32.AssignProcessToJobObject.argtypes = [_ctypes.c_void_p, _ctypes.c_void_p]
+    _k32.AssignProcessToJobObject.restype = _ctypes.c_bool
+    _k32.TerminateJobObject.argtypes = [_ctypes.c_void_p, _ctypes.c_uint]
+    _k32.TerminateJobObject.restype = _ctypes.c_bool
+    _k32.CloseHandle.argtypes = [_ctypes.c_void_p]
+    _k32.CloseHandle.restype = _ctypes.c_bool
+
+    _JOB_OBJECT_LIMIT_JOB_TIME = 0x00000004
+    _JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
+    _JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100
+    _JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _JobObjectExtendedLimitInformation = 9
+
+    class _WinJob:
+        def __init__(self, memory_limit=None, process_limit=None, cpu_seconds=None):
+            self.handle = None
+            h = _k32.CreateJobObjectW(None, None)
+            if not h:
+                return
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            flags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if process_limit:
+                flags |= _JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                info.BasicLimitInformation.ActiveProcessLimit = int(process_limit)
+            if memory_limit:
+                flags |= _JOB_OBJECT_LIMIT_PROCESS_MEMORY | _JOB_OBJECT_LIMIT_JOB_MEMORY
+                info.ProcessMemoryLimit = int(memory_limit)
+                info.JobMemoryLimit = int(memory_limit)
+            if cpu_seconds:
+                flags |= _JOB_OBJECT_LIMIT_JOB_TIME
+                info.BasicLimitInformation.PerJobUserTimeLimit = int(cpu_seconds * 10_000_000)
+            info.BasicLimitInformation.LimitFlags = flags
+            if not _k32.SetInformationJobObject(
+                    h, _JobObjectExtendedLimitInformation,
+                    _ctypes.byref(info), _ctypes.sizeof(info)):
+                _k32.CloseHandle(h)
+                return
+            self.handle = h
+
+        def assign(self, process_handle):
+            if not self.handle or not process_handle:
+                return False
+            try:
+                return bool(_k32.AssignProcessToJobObject(
+                    self.handle, _ctypes.c_void_p(int(process_handle))))
+            except Exception:
+                return False
+
+        def peak_memory(self):
+            if not self.handle:
+                return 0
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            ret = _ctypes.c_uint32(0)
+            if not _k32.QueryInformationJobObject(
+                    self.handle, _JobObjectExtendedLimitInformation,
+                    _ctypes.byref(info), _ctypes.sizeof(info), _ctypes.byref(ret)):
+                return 0
+            return int(info.PeakJobMemoryUsed or info.PeakProcessMemoryUsed or 0)
+
+        def terminate(self):
+            if self.handle:
+                _k32.TerminateJobObject(self.handle, 1)
+
+        def close(self):
+            if self.handle:
+                _k32.CloseHandle(self.handle)
+                self.handle = None
+else:
+    _WinJob = None
+
+
 def _minimal_env():
     env = {
         'PATH': os.environ.get('PATH', ''),
@@ -648,7 +955,25 @@ def _kill_tree(pid):
         pass
 
 
-def _run_limited(cmd, stdin_data, timeout, cwd):
+def _looks_like_memory_error(rc, err_text, peak, memory_limit):
+    if not memory_limit:
+        return False
+    low = (err_text or '').lower()
+    for kw in ('std::bad_alloc', 'bad_alloc', 'memoryerror', 'out of memory',
+               'cannot allocate memory', 'not enough memory'):
+        if kw in low:
+            return True
+    if os.name == 'nt':
+        code = rc & 0xFFFFFFFF if isinstance(rc, int) else 0
+        if code in (0xC0000017, 0xC000012D):  # STATUS_NO_MEMORY / COMMITMENT_LIMIT
+            return True
+    if peak and peak >= int(memory_limit * 0.95):
+        return True
+    return False
+
+
+def _run_limited(cmd, stdin_data, timeout, cwd, memory_limit=None,
+                 process_limit=None, cpu_seconds=None):
     stdin_path = os.path.join(cwd, '__stdin__.tmp')
     with open(stdin_path, 'wb') as f:
         f.write(stdin_data.encode('utf-8', errors='replace'))
@@ -657,17 +982,47 @@ def _run_limited(cmd, stdin_data, timeout, cwd):
     err_buf = bytearray()
     truncated = threading.Event()
 
-    with open(stdin_path, 'rb') as fin:
-        p = subprocess.Popen(
-            cmd,
-            stdin=fin,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=cwd,
-            env=_minimal_env(),
-            creationflags=CREATE_NO_WINDOW,
-            start_new_session=(os.name != 'nt'),
-        )
+    # Windows：先建 Job 再启动进程，启动后立刻绑定
+    job = None
+    if os.name == 'nt' and _WinJob is not None:
+        job = _WinJob(memory_limit=memory_limit, process_limit=process_limit,
+                      cpu_seconds=cpu_seconds)
+
+    preexec = None
+    if os.name != 'nt':
+        preexec = _linux_preexec(memory_limit, cpu_seconds)
+
+    try:
+        with open(stdin_path, 'rb') as fin:
+            p = subprocess.Popen(
+                cmd,
+                stdin=fin,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=cwd,
+                env=_minimal_env(),
+                creationflags=CREATE_NO_WINDOW,
+                start_new_session=(os.name != 'nt'),
+                preexec_fn=preexec,
+            )
+    except Exception:
+        if job is not None and job.handle:
+            job.close()
+        try:
+            os.remove(stdin_path)
+        except OSError:
+            pass
+        raise
+
+    job_assigned = False
+    if job is not None and job.handle:
+        job_assigned = job.assign(getattr(p, '_handle', None))
+
+    def kill_child():
+        if job is not None and job.handle:
+            job.terminate()
+        else:
+            _kill_tree(p.pid)
 
     def pump(pipe, buf):
         try:
@@ -680,7 +1035,7 @@ def _run_limited(cmd, stdin_data, timeout, cwd):
                     buf += chunk[:room]
                 if len(chunk) > max(room, 0):
                     truncated.set()
-                    _kill_tree(p.pid)
+                    kill_child()
                     break
         except Exception:
             pass
@@ -696,19 +1051,27 @@ def _run_limited(cmd, stdin_data, timeout, cwd):
     t_err.start()
 
     timed_out = False
+    deadline = time.monotonic() + timeout
     try:
-        p.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_tree(p.pid)
-        try:
-            p.wait(timeout=3)
-        except Exception:
-            pass
-
-    # 即使正常退出，也清理它可能留下的后台子进程
-    if not timed_out:
-        _kill_tree(p.pid)
+        while True:
+            if p.poll() is not None:
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                kill_child()
+                try:
+                    p.wait(timeout=3)
+                except Exception:
+                    pass
+                break
+            time.sleep(0.02)
+    finally:
+        # 关闭 Job 句柄时 KILL_ON_JOB_CLOSE 会清掉残留子进程
+        peak = job.peak_memory() if job is not None else 0
+        if job is not None and job.handle:
+            job.close()
+        elif not timed_out:
+            _kill_tree(p.pid)
 
     t_out.join(3)
     t_err.join(3)
@@ -717,10 +1080,17 @@ def _run_limited(cmd, stdin_data, timeout, cwd):
     except OSError:
         pass
 
+    # 未绑定 Job 时内存限制没生效，内存错误只能看 stderr / 返回码
+    effective_limit = memory_limit if (job is None or job_assigned) else None
+
     if truncated.is_set():
         raise OutputLimitExceeded()
     if timed_out:
         raise subprocess.TimeoutExpired(cmd, timeout)
+    if p.returncode != 0 and _looks_like_memory_error(
+            p.returncode, bytes(err_buf).decode('utf-8', errors='replace'),
+            peak, effective_limit):
+        raise MemoryLimitExceeded()
 
     return (
         p.returncode,
@@ -729,9 +1099,46 @@ def _run_limited(cmd, stdin_data, timeout, cwd):
     )
 
 
+def _linux_preexec(memory_limit, cpu_seconds):
+    """Linux 兜底：用 rlimit 限制地址空间 / CPU 时间 / 文件大小。"""
+    import resource
+
+    def _apply():
+        try:
+            if memory_limit:
+                resource.setrlimit(resource.RLIMIT_AS, (memory_limit, memory_limit))
+            if cpu_seconds:
+                sec = max(1, int(cpu_seconds))
+                resource.setrlimit(resource.RLIMIT_CPU, (sec, sec + 1))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024, 16 * 1024 * 1024))
+            resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+        except Exception:
+            pass
+
+    return _apply
+
+
 # ============================================================
 # 8. 判题核心
 # ============================================================
+_GPP_STD_CACHE = {}
+
+
+def _gpp_std_flag(path):
+    """按编译器能力自动选择 -std：c++14 → c++11 → 不加。"""
+    key = os.path.normcase(os.path.normpath(path or ''))
+    if key in _GPP_STD_CACHE:
+        return _GPP_STD_CACHE[key]
+    flag = ''
+    if path:
+        for cand in ('-std=c++14', '-std=c++11'):
+            if _gpp_supports_std(path, cand):
+                flag = cand
+                break
+    _GPP_STD_CACHE[key] = flag
+    return flag
+
+
 def judge_submission(code, language, problem_dir, time_limit_ms=2000):
     time_limit_ms = clamp_time_limit(time_limit_ms)
     workdir = tempfile.mkdtemp(prefix='woj_judge_')
@@ -762,17 +1169,16 @@ def judge_submission(code, language, problem_dir, time_limit_ms=2000):
             with open(src, 'w', encoding='utf-8') as f:
                 f.write(code)
             try:
+                compile_cmd = [GPP_PATH, src, '-o', exe, '-O2']
+                std_flag = _gpp_std_flag(GPP_PATH)
+                if std_flag:
+                    compile_cmd.append(std_flag)
+                compile_cmd += ['-DONLINE_JUDGE', '-static-libstdc++', '-static-libgcc']
                 rc, out, err = _run_limited(
-                    [
-                        GPP_PATH, src,
-                        '-o', exe,
-                        '-O2',
-                        '-std=c++14',
-                        '-DONLINE_JUDGE',
-                        '-static-libstdc++',
-                        '-static-libgcc',
-                    ],
+                    compile_cmd,
                     '', 20, workdir,
+                    process_limit=16,
+                    cpu_seconds=20,
                 )
             except OutputLimitExceeded:
                 return 'Output Limit Exceeded', '编译输出超过限制'
@@ -793,6 +1199,9 @@ def judge_submission(code, language, problem_dir, time_limit_ms=2000):
         else:
             return 'System Error', f'暂不支持的语言: {language}'
 
+        mem_limit = _sandbox_memory_limit()
+        cpu_seconds = max(1.0, time_limit_ms / 1000.0 + 0.5)
+
         for idx, (inp, outp) in enumerate(cases, 1):
             with open(inp, 'r', encoding='utf-8', errors='replace') as f:
                 stdin_data = f.read()
@@ -804,9 +1213,16 @@ def judge_submission(code, language, problem_dir, time_limit_ms=2000):
                 try:
                     rc, out, err = _run_limited(
                         run_cmd, stdin_data, time_limit_ms / 1000.0, case_dir,
+                        memory_limit=mem_limit,
+                        process_limit=SANDBOX_PROCESS_LIMIT,
+                        cpu_seconds=cpu_seconds,
                     )
                 except OutputLimitExceeded:
                     return 'Output Limit Exceeded', f'测试点 {idx} 输出超过 1MB'
+                except MemoryLimitExceeded:
+                    return 'Memory Limit Exceeded', (
+                        f'测试点 {idx} 超出内存限制（{mem_limit // 1048576} MB）'
+                    )
                 except subprocess.TimeoutExpired:
                     return 'Time Limit Exceeded', f'测试点 {idx} 超时'
             finally:
@@ -827,6 +1243,1099 @@ def judge_submission(code, language, problem_dir, time_limit_ms=2000):
         return 'System Error', str(e)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+# ============================================================
+# 8.5 运行监控（仅标准库实现；安装 psutil 时自动优先使用）
+# ============================================================
+START_TIME = time.time()
+CREATE_NO_WINDOW_FLAG = 0x08000000 if os.name == 'nt' else 0
+
+try:
+    import psutil as _psutil
+except Exception:
+    _psutil = None
+
+MONITOR_GPU_TTL = 3.0
+MONITOR_GPU_WIN_TTL = 4.0
+MONITOR_GPU_FAIL_TTL = 30.0
+PRESENCE_ONLINE_SECONDS = 90
+PRESENCE_IDLE_SECONDS = 600
+EVENT_LOG_MAX = 200
+EVENTS_PAYLOAD_LIMIT = 60
+
+PAGE_LABELS = {
+    '/me': '站点首页',
+    '/problems': '题库列表',
+    '/submissions': '提交记录',
+    '/tags': '标签列表',
+    '/submit': '提交代码',
+    '/users': '管理后台',
+    '/admin/monitor': '管理后台 · 系统监控',
+}
+
+_PRESENCE = {}
+_PRESENCE_LOCK = threading.Lock()
+_EVENT_LOG = []
+_EVENT_LOCK = threading.Lock()
+_MONITOR_LOCK = threading.Lock()
+_CPU_STATE = {'rows': None, 'ts': 0.0}
+_NET_STATE = {'ts': 0.0, 'rx': 0, 'tx': 0}
+_GPU_STATE = {'ts': 0.0, 'ttl': 0.0, 'data': None}
+_HOST_CACHE = {}
+_SUB_STATS = {'ts': 0.0, 'data': {}}
+
+
+def push_event(kind, text, user=None, user_id=None, username=None):
+    """记录一条管理员可见的动态，只保留最近 EVENT_LOG_MAX 条。"""
+    if isinstance(user, dict):
+        user_id = user.get('id', user_id)
+        username = user.get('username', username)
+    elif isinstance(user, str):
+        username = user
+    entry = {
+        'type': kind,
+        'text': text,
+        'userId': user_id,
+        'username': username or '',
+        'ts': time.time(),
+    }
+    with _EVENT_LOCK:
+        _EVENT_LOG.append(entry)
+        if len(_EVENT_LOG) > EVENT_LOG_MAX:
+            del _EVENT_LOG[:len(_EVENT_LOG) - EVENT_LOG_MAX]
+
+
+def touch_presence(user, page=None, ip=None):
+    """记录/刷新用户在线的最后活动时间，用于在线状态统计。"""
+    if not isinstance(user, dict) or user.get('id') is None:
+        return
+    now = time.time()
+    uid = user['id']
+    with _PRESENCE_LOCK:
+        entry = _PRESENCE.get(uid) or {}
+        entry['lastSeen'] = now
+        entry['username'] = user.get('username', entry.get('username', ''))
+        if ip:
+            entry['ip'] = ip
+        if page:
+            entry['page'] = page
+        entry.setdefault('ip', '')
+        entry.setdefault('page', '')
+        _PRESENCE[uid] = entry
+        if len(_PRESENCE) > 2000:
+            for k in [k for k, v in _PRESENCE.items()
+                      if now - v.get('lastSeen', 0) > 24 * 3600]:
+                _PRESENCE.pop(k, None)
+
+
+def clear_presence(user_id):
+    if user_id is None:
+        return
+    with _PRESENCE_LOCK:
+        _PRESENCE.pop(user_id, None)
+
+
+# -------- 静态主机信息 --------
+def _read_os_pretty_name():
+    try:
+        with open('/etc/os-release', 'r', encoding='utf-8', errors='ignore') as f:
+            for line in f:
+                if line.startswith('PRETTY_NAME='):
+                    return line.split('=', 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return ''
+
+
+def _read_cpu_model():
+    try:
+        with open('/proc/cpuinfo', 'r', encoding='utf-8', errors='ignore') as f:
+            for line in f:
+                if line.lower().startswith('model name'):
+                    return line.split(':', 1)[1].strip()
+                if line.strip():
+                    continue
+    except OSError:
+        pass
+    if os.name == 'nt':
+        try:
+            import winreg
+            key = winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            )
+            return str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
+        except Exception:
+            pass
+    try:
+        return platform.processor() or ''
+    except Exception:
+        return ''
+
+
+def _host_info():
+    if _HOST_CACHE:
+        return _HOST_CACHE
+    os_name = _read_os_pretty_name() or (platform.system() or 'Unknown')
+    if not _read_os_pretty_name() and platform.release():
+        os_name = f"{platform.system()} {platform.release()}"
+    _HOST_CACHE.update({
+        'hostname': socket.gethostname(),
+        'os': os_name,
+        'kernel': platform.release() or platform.version() or '',
+        'cpuModel': _read_cpu_model() or '',
+        'cores': os.cpu_count() or 0,
+        'python': platform.python_version(),
+    })
+    return _HOST_CACHE
+
+
+# -------- CPU 采样 --------
+def _delta_pct(prev, cur):
+    idle_d = cur[0] - prev[0]
+    total_d = cur[1] - prev[1]
+    if total_d <= 0:
+        return None
+    return max(0.0, min(100.0, (1.0 - idle_d / total_d) * 100.0))
+
+
+def _psutil_cpu_rows():
+    if _psutil is None:
+        return None
+    try:
+        per = _psutil.cpu_times(percpu=True)
+    except Exception:
+        return None
+    if not per:
+        return None
+    rows = []
+    for t in per:
+        idle = float(getattr(t, 'idle', 0.0) or 0.0) + float(getattr(t, 'iowait', 0.0) or 0.0)
+        total = idle \
+            + float(getattr(t, 'user', 0.0) or 0.0) \
+            + float(getattr(t, 'nice', 0.0) or 0.0) \
+            + float(getattr(t, 'system', 0.0) or 0.0) \
+            + float(getattr(t, 'irq', 0.0) or 0.0) \
+            + float(getattr(t, 'softirq', 0.0) or 0.0) \
+            + float(getattr(t, 'steal', 0.0) or 0.0)
+        rows.append((idle, total))
+    return rows or None
+
+
+def _proc_cpu_rows():
+    try:
+        with open('/proc/stat', 'r', encoding='ascii', errors='ignore') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    rows = []
+    for line in lines:
+        if not line.startswith('cpu'):
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        suffix = parts[0][3:]
+        if not suffix.isdigit():
+            continue  # 跳过汇总行 cpu
+        vals = []
+        for x in parts[1:9]:
+            try:
+                vals.append(float(x))
+            except ValueError:
+                vals.append(0.0)
+        while len(vals) < 8:
+            vals.append(0.0)
+        idle = vals[3] + vals[4]
+        rows.append((idle, sum(vals)))
+    return rows or None
+
+
+def _win_cpu_row():
+    if os.name != 'nt':
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class FILETIME(ctypes.Structure):
+            _fields_ = [('dwLowDateTime', wintypes.DWORD),
+                        ('dwHighDateTime', wintypes.DWORD)]
+
+        idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
+        ok = ctypes.windll.kernel32.GetSystemTimes(
+            ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
+        if not ok:
+            return None
+
+        def to_int(ft):
+            return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+
+        return (to_int(idle), to_int(kernel) + to_int(user))
+    except Exception:
+        return None
+
+
+def _cpu_snapshot():
+    rows = _psutil_cpu_rows()
+    if rows:
+        return rows, True
+    rows = _proc_cpu_rows()
+    if rows:
+        return rows, True
+    row = _win_cpu_row()
+    if row:
+        return [row], False
+    return None, False
+
+
+def _sample_cpu():
+    rows, per_core_ok = _cpu_snapshot()
+    count = os.cpu_count() or 0
+    if not rows:
+        return {'percent': None, 'cores': [], 'count': count, 'perCore': False}
+
+    prev = _CPU_STATE.get('rows')
+    prev_ts = _CPU_STATE.get('ts', 0.0)
+    now = time.time()
+    if prev is None or len(prev) != len(rows) or now - prev_ts > 60:
+        time.sleep(0.2)
+        rows2, ok2 = _cpu_snapshot()
+        if rows2:
+            prev, rows = rows, rows2
+            per_core_ok = per_core_ok and ok2
+        else:
+            prev = rows
+
+    _CPU_STATE['rows'] = rows
+    _CPU_STATE['ts'] = time.time()
+
+    overall = _delta_pct(
+        (sum(r[0] for r in prev), sum(r[1] for r in prev)),
+        (sum(r[0] for r in rows), sum(r[1] for r in rows)),
+    )
+    cores = []
+    if per_core_ok and len(prev) == len(rows):
+        for a, b in zip(prev, rows):
+            v = _delta_pct(a, b)
+            if v is not None:
+                cores.append(round(v, 1))
+
+    return {
+        'percent': round(overall, 1) if overall is not None else 0.0,
+        'cores': cores,
+        'count': len(cores) or count,
+        'perCore': bool(cores),
+    }
+
+
+# -------- 内存 / 磁盘 / 网络 --------
+def _win_memory():
+    if os.name != 'nt':
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ('dwLength', wintypes.DWORD),
+                ('dwMemoryLoad', wintypes.DWORD),
+                ('ullTotalPhys', ctypes.c_ulonglong),
+                ('ullAvailPhys', ctypes.c_ulonglong),
+                ('ullTotalPageFile', ctypes.c_ulonglong),
+                ('ullAvailPageFile', ctypes.c_ulonglong),
+                ('ullTotalVirtual', ctypes.c_ulonglong),
+                ('ullAvailVirtual', ctypes.c_ulonglong),
+                ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
+            ]
+
+        st = MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(st)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return None
+        total = int(st.ullTotalPhys)
+        avail = int(st.ullAvailPhys)
+        used = max(0, total - avail)
+        swap_total = max(0, int(st.ullTotalPageFile) - total)
+        swap_used = max(0, swap_total - max(0, int(st.ullAvailPageFile) - avail))
+        return {
+            'total': total,
+            'used': used,
+            'available': avail,
+            'percent': round(used / total * 100, 1) if total else 0.0,
+            'swapTotal': swap_total,
+            'swapUsed': swap_used,
+        }
+    except Exception:
+        return None
+
+
+def _sample_memory():
+    if _psutil is not None:
+        try:
+            vm = _psutil.virtual_memory()
+            sw = _psutil.swap_memory()
+            return {
+                'total': int(vm.total),
+                'used': int(vm.total - vm.available),
+                'available': int(vm.available),
+                'percent': round(float(vm.percent), 1),
+                'swapTotal': int(sw.total),
+                'swapUsed': int(sw.used),
+            }
+        except Exception:
+            pass
+
+    info = {}
+    try:
+        with open('/proc/meminfo', 'r', encoding='ascii', errors='ignore') as f:
+            for line in f:
+                key, _, rest = line.partition(':')
+                parts = rest.strip().split()
+                if parts:
+                    info[key.strip()] = int(parts[0]) * 1024
+    except OSError:
+        pass
+    total = info.get('MemTotal', 0)
+    if total:
+        avail = info.get('MemAvailable', info.get('MemFree', 0))
+        used = max(0, total - avail)
+        swap_total = info.get('SwapTotal', 0)
+        swap_free = info.get('SwapFree', 0)
+        return {
+            'total': total,
+            'used': used,
+            'available': avail,
+            'percent': round(used / total * 100, 1),
+            'swapTotal': swap_total,
+            'swapUsed': max(0, swap_total - swap_free),
+        }
+
+    win = _win_memory()
+    if win:
+        return win
+    return {'total': 0, 'used': 0, 'available': 0, 'percent': 0.0,
+            'swapTotal': 0, 'swapUsed': 0}
+
+
+def _sample_disk():
+    try:
+        usage = shutil.disk_usage(ROOT_DIR)
+        return {
+            'path': ROOT_DIR,
+            'total': int(usage.total),
+            'used': int(usage.used),
+            'free': int(usage.free),
+            'percent': round(usage.used / usage.total * 100, 1) if usage.total else 0.0,
+        }
+    except Exception:
+        return {'path': ROOT_DIR, 'total': 0, 'used': 0, 'free': 0, 'percent': 0.0}
+
+
+def _net_rate_bytes(now, rx, tx):
+    prev_ts = _NET_STATE.get('ts', 0.0)
+    dt = now - prev_ts
+    if prev_ts and 0 < dt <= 60:
+        rx_rate = max(0.0, (rx - _NET_STATE['rx']) / dt)
+        tx_rate = max(0.0, (tx - _NET_STATE['tx']) / dt)
+    else:
+        rx_rate = tx_rate = 0.0
+    _NET_STATE.update({'ts': now, 'rx': rx, 'tx': tx})
+    return {
+        'rxRateKB': round(rx_rate / 1024.0, 1),
+        'txRateKB': round(tx_rate / 1024.0, 1),
+        'rxTotal': rx,
+        'txTotal': tx,
+    }
+
+
+def _sample_network():
+    now = time.time()
+    if _psutil is not None:
+        try:
+            io = _psutil.net_io_counters()
+            if io is not None:
+                return _net_rate_bytes(now, int(io.bytes_recv), int(io.bytes_sent))
+        except Exception:
+            pass
+
+    rx = tx = None
+    try:
+        with open('/proc/net/dev', 'r', encoding='ascii', errors='ignore') as f:
+            lines = f.readlines()[2:]
+        rx = tx = 0
+        for line in lines:
+            if ':' not in line:
+                continue
+            name, _, rest = line.partition(':')
+            if name.strip() == 'lo':
+                continue
+            cols = rest.split()
+            if len(cols) < 9:
+                continue
+            rx += int(cols[0])
+            tx += int(cols[8])
+    except OSError:
+        rx = tx = None
+    except ValueError:
+        rx = tx = None
+
+    if rx is None:
+        return {'rxRateKB': 0.0, 'txRateKB': 0.0, 'rxTotal': 0, 'txTotal': 0}
+    return _net_rate_bytes(now, rx, tx)
+
+
+# -------- GPU（nvidia-smi，可选） --------
+def _to_float(v):
+    try:
+        return float(str(v).strip())
+    except Exception:
+        return None
+
+
+def _to_int(v, default):
+    try:
+        return int(str(v).strip())
+    except Exception:
+        return default
+
+
+def _query_nvidia_smi():
+    exe = shutil.which('nvidia-smi')
+    if not exe and os.name == 'nt':
+        for cand in (
+            r'C:\Windows\System32\nvidia-smi.exe',
+            r'C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe',
+        ):
+            if os.path.exists(cand):
+                exe = cand
+                break
+    if not exe:
+        return None
+
+    cmd = [
+        exe,
+        '--query-gpu=index,name,utilization.gpu,memory.used,memory.total,'
+        'temperature.gpu,power.draw',
+        '--format=csv,noheader,nounits',
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=3,
+            creationflags=CREATE_NO_WINDOW_FLAG,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+
+    text = (proc.stdout or b'').decode('utf-8', errors='replace')
+    gpus = []
+    for line in text.splitlines():
+        cols = [c.strip() for c in line.split(',')]
+        if len(cols) < 7:
+            continue
+        gpus.append({
+            'index': _to_int(cols[0], len(gpus)),
+            'name': cols[1],
+            'vendor': 'nvidia',
+            'source': 'nvidia-smi',
+            'util': _to_float(cols[2]),
+            'memUsedMB': _to_float(cols[3]),
+            'memTotalMB': _to_float(cols[4]),
+            'temp': _to_float(cols[5]),
+            'power': _to_float(cols[6]),
+        })
+    return gpus or None
+
+
+def _as_list(value):
+    """PowerShell 的 ConvertTo-Json 会把单元素数组序列化成对象，这里统一成列表。"""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        return [value]
+    return []
+
+
+def _gpu_vendor(name):
+    low = str(name or '').lower()
+    if 'nvidia' in low or 'geforce' in low or 'quadro' in low or 'tesla' in low:
+        return 'nvidia'
+    if 'amd' in low or 'radeon' in low or 'ati ' in low:
+        return 'amd'
+    if 'intel' in low:
+        return 'intel'
+    return 'unknown'
+
+
+def _gpu_name_norm(text):
+    s = str(text or '').lower()
+    for token in ('(tm)', '(r)', '(c)'):
+        s = s.replace(token, ' ')
+    s = re.sub(r'[^a-z0-9]+', ' ', s)
+    return ' '.join(s.split())
+
+
+_GPU_SKIP_WORDS = ('microsoft basic', 'remote display', 'virtual', 'parsec', 'indirect display', 'mirror driver')
+_WIN_GPU_CLASS_KEY = r'SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+
+
+def _is_virtual_gpu(name):
+    low = str(name or '').lower()
+    return any(w in low for w in _GPU_SKIP_WORDS)
+
+
+def _powershell_exe():
+    exe = shutil.which('powershell')
+    if not exe and os.name == 'nt':
+        for cand in (
+            r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
+            r'C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe',
+        ):
+            if os.path.exists(cand):
+                exe = cand
+                break
+    return exe
+
+
+def _run_powershell(script, timeout=15):
+    """用 -EncodedCommand 执行 PowerShell，避免参数转义 / 中文编码问题。
+
+    返回 (stdout, error)；失败时 stdout 为 None。
+    """
+    exe = _powershell_exe()
+    if not exe:
+        return None, '未找到 powershell.exe'
+    try:
+        encoded = base64.b64encode(script.encode('utf-16-le')).decode('ascii')
+        proc = subprocess.run(
+            [exe, '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW_FLAG,
+        )
+    except subprocess.TimeoutExpired:
+        return None, 'PowerShell 查询超时（>%s 秒）' % timeout
+    except Exception as e:
+        return None, 'PowerShell 启动失败: %s' % e
+    out = (proc.stdout or b'').decode('utf-8-sig', errors='replace').strip()
+    err = (proc.stderr or b'').decode('utf-8-sig', errors='replace').strip()
+    if proc.returncode != 0 or not out:
+        return None, err or ('PowerShell 退出码 %s' % proc.returncode)
+    return out, ''
+
+
+def _reg_to_int(raw):
+    if raw is None:
+        return 0
+    if isinstance(raw, bool):
+        return 0
+    if isinstance(raw, int):
+        return raw if raw > 0 else 0
+    if isinstance(raw, (bytes, bytearray)):
+        for size in (8, 4):
+            if len(raw) >= size:
+                try:
+                    return max(0, int.from_bytes(raw[:size], 'little'))
+                except Exception:
+                    return 0
+        return 0
+    try:
+        return max(0, int(float(str(raw).strip())))
+    except Exception:
+        return 0
+
+
+def _enum_windows_gpu_registry():
+    """直接从注册表枚举显示适配器，不启动 PowerShell，作为兜底与显存来源。"""
+    try:
+        import winreg
+    except Exception:
+        return []
+    try:
+        root = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _WIN_GPU_CLASS_KEY)
+    except OSError:
+        return []
+    found = []
+    try:
+        idx = 0
+        while True:
+            try:
+                sub = winreg.EnumKey(root, idx)
+            except OSError:
+                break
+            idx += 1
+            if not re.match(r'^\d{4}$', sub):
+                continue
+            try:
+                key = winreg.OpenKey(root, sub)
+            except OSError:
+                continue
+            try:
+                def _read(key=key, val_name=''):
+                    try:
+                        val, _ = winreg.QueryValueEx(key, val_name)
+                        return val
+                    except OSError:
+                        return None
+
+                desc = _read(val_name='DriverDesc')
+                if not desc or _is_virtual_gpu(desc):
+                    continue
+                vram = _reg_to_int(_read(val_name='HardwareInformation.qwMemorySize'))
+                if not vram:
+                    vram = _reg_to_int(_read(val_name='HardwareInformation.MemorySize'))
+                found.append({'name': str(desc).strip(), 'vram': vram})
+            finally:
+                try:
+                    winreg.CloseKey(key)
+                except Exception:
+                    pass
+    finally:
+        try:
+            winreg.CloseKey(root)
+        except Exception:
+            pass
+
+    dedup = {}
+    for a in found:
+        norm = _gpu_name_norm(a['name'])
+        if not norm:
+            continue
+        prev = dedup.get(norm)
+        if not prev or a['vram'] > prev['vram']:
+            dedup[norm] = a
+    return list(dedup.values())
+
+
+_WIN_GPU_PS = (
+    "$ErrorActionPreference='SilentlyContinue';"
+    "$ProgressPreference='SilentlyContinue';"
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+    "$a=@(Get-CimInstance Win32_VideoController | ForEach-Object {"
+    " [pscustomobject]@{name=$_.Name;ram=$_.AdapterRAM;driver=$_.DriverVersion} });"
+    "$e=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine | ForEach-Object {"
+    " [pscustomobject]@{name=$_.Name;util=$_.UtilizationPercentage} });"
+    "$m=@(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | ForEach-Object {"
+    " [pscustomobject]@{name=$_.Name;dedicated=$_.DedicatedUsage} });"
+    "$r=@(Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}'"
+    " | Where-Object { $_.PSChildName -match '^[0-9]{4}$' } | ForEach-Object {"
+    " $p=Get-ItemProperty $_.PSPath;"
+    " [pscustomobject]@{desc=$p.DriverDesc;vram=$p.'HardwareInformation.qwMemorySize'} });"
+    "[pscustomobject]@{adapters=$a;engines=$e;memory=$m;regs=$r}"
+    " | ConvertTo-Json -Compress -Depth 4"
+)
+
+
+def _query_gpu_windows(timeout=15):
+    """Windows：注册表枚举型号（快且稳）+ PowerShell/CIM 读取占用。
+
+    拆成两步的好处：即使性能计数器 CIM 查询超时或不可用，
+    显卡型号 / 显存容量仍能通过注册表识别出来，不会整块显示“未检测到 GPU”。
+    """
+    reg_adapters = _enum_windows_gpu_registry()
+    info = {}
+    text, err = _run_powershell(_WIN_GPU_PS, timeout=timeout)
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                info = parsed
+        except Exception:
+            err = 'GPU 查询结果解析失败'
+    gpus = _parse_windows_gpu(info, reg_adapters=reg_adapters)
+    return gpus, err
+
+
+def _parse_windows_gpu(info, reg_adapters=None):
+    if not isinstance(info, dict):
+        info = {}
+
+    # ---------- 显卡列表 ----------
+    ps_adapters = [
+        a for a in _as_list(info.get('adapters'))
+        if isinstance(a, dict) and a.get('name') and not _is_virtual_gpu(a.get('name'))
+    ]
+    rows = []
+    ps_names = set()
+    for a in ps_adapters:
+        name = str(a.get('name')).strip()
+        ps_names.add(_gpu_name_norm(name))
+        try:
+            ram = int(float(a.get('ram') or 0))
+        except Exception:
+            ram = 0
+        # AdapterRAM 是 32 位，超过 4 GB 会溢出，溢出值不可信
+        ram = ram if 0 < ram < 0xFFF00000 else 0
+        rows.append({'name': name, 'vram': ram})
+    if not rows:
+        for a in (reg_adapters or []):
+            if isinstance(a, dict) and a.get('name') and not _is_virtual_gpu(a.get('name')):
+                rows.append({'name': str(a['name']).strip(), 'vram': _reg_to_int(a.get('vram'))})
+    else:
+        # 合并注册表里存在但 CIM 没返回的显卡
+        for a in (reg_adapters or []):
+            if not isinstance(a, dict) or not a.get('name'):
+                continue
+            norm = _gpu_name_norm(a['name'])
+            if norm and norm not in ps_names:
+                ps_names.add(norm)
+                rows.append({'name': str(a['name']).strip(), 'vram': _reg_to_int(a.get('vram'))})
+
+    if not rows:
+        return None
+
+    # 注册表显存容量（字节），按显卡描述建立索引
+    reg_vram = {}
+    for r in _as_list(info.get('regs')):
+        if not isinstance(r, dict):
+            continue
+        desc = _gpu_name_norm(r.get('desc'))
+        vram = _reg_to_int(r.get('vram'))
+        if desc and vram > 0:
+            reg_vram[desc] = max(reg_vram.get(desc, 0), vram)
+    for a in (reg_adapters or []):
+        if not isinstance(a, dict):
+            continue
+        desc = _gpu_name_norm(a.get('name'))
+        vram = _reg_to_int(a.get('vram'))
+        if desc and vram > 0:
+            reg_vram[desc] = max(reg_vram.get(desc, 0), vram)
+
+    def match_vram(adapter_name):
+        n = _gpu_name_norm(adapter_name)
+        if not n:
+            return 0
+        for desc, vram in reg_vram.items():
+            if desc in n or n in desc:
+                return vram
+        tokens = set(n.split())
+        best, best_score = 0, 0.0
+        for desc, vram in reg_vram.items():
+            d = set(desc.split())
+            if not d:
+                continue
+            score = len(tokens & d) / float(len(d))
+            if score > best_score:
+                best, best_score = vram, score
+        return best if best_score >= 0.6 else 0
+
+    for row in rows:
+        from_reg = match_vram(row['name'])
+        if from_reg:
+            row['vram'] = max(row['vram'], from_reg)
+        row['vendor'] = _gpu_vendor(row['name'])
+
+    # 主显卡：优先非 Intel 独显，其次显存最大
+    discrete = [r for r in rows if r['vendor'] != 'intel']
+    primary = max(discrete or rows, key=lambda r: r['vram'])
+    rows.sort(key=lambda r: (r is not primary, -(r['vram'] or 0)))
+
+    # ---------- 利用率：按引擎类型汇总所有进程，取最高引擎类型 ----------
+    per_type = {}
+    for e in _as_list(info.get('engines')):
+        if not isinstance(e, dict):
+            continue
+        m = re.search(r'engtype_(\w+)', str(e.get('name') or ''), re.I)
+        kind = m.group(1) if m else 'all'
+        try:
+            val = float(e.get('util') or 0)
+        except Exception:
+            val = 0.0
+        if val > 0:
+            per_type[kind] = per_type.get(kind, 0.0) + val
+    util = None
+    if per_type:
+        util = round(min(100.0, max(per_type.values())), 1)
+
+    # ---------- 显存占用：DedicatedUsage 之和 ----------
+    used_bytes = 0.0
+    has_mem = False
+    for e in _as_list(info.get('memory')):
+        if not isinstance(e, dict):
+            continue
+        has_mem = True
+        try:
+            used_bytes += float(e.get('dedicated') or 0)
+        except Exception:
+            pass
+
+    total_mb = round(primary['vram'] / 1048576.0) if primary['vram'] else None
+    used_mb = round(used_bytes / 1048576.0, 1) if has_mem else None
+    if used_mb is not None and total_mb:
+        used_mb = min(used_mb, float(total_mb))
+
+    result = []
+    for i, row in enumerate(rows):
+        is_primary = row is primary
+        result.append({
+            'index': i,
+            'name': row['name'],
+            'vendor': row['vendor'],
+            'source': 'windows-cim',
+            'util': util if is_primary else None,
+            'memUsedMB': used_mb if is_primary else None,
+            'memTotalMB': round(row['vram'] / 1048576.0) if row['vram'] else None,
+            'temp': None,
+            'power': None,
+        })
+    return result
+
+
+def _read_sysfs(path):
+    try:
+        with open(path, 'r', encoding='ascii', errors='replace') as f:
+            return f.read().strip()
+    except Exception:
+        return None
+
+
+def _query_gpu_sysfs(root='/sys/class/drm'):
+    """Linux：从 /sys/class/drm 读取 GPU（AMD amdgpu 有 gpu_busy_percent 与显存计数）。"""
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return None
+    gpus = []
+    for name in names:
+        if not re.match(r'^card\d+$', name):
+            continue
+        dev = os.path.join(root, name, 'device')
+        busy = _read_sysfs(os.path.join(dev, 'gpu_busy_percent'))
+        total = _read_sysfs(os.path.join(dev, 'mem_info_vram_total'))
+        used = _read_sysfs(os.path.join(dev, 'mem_info_vram_used'))
+        if busy is None and total is None:
+            continue
+        total_b = _to_int(total, 0) if total else 0
+        used_b = _to_int(used, 0) if used else 0
+        temp = None
+        power = None
+        hwmon_root = os.path.join(dev, 'hwmon')
+        try:
+            for hw in sorted(os.listdir(hwmon_root)):
+                t = _read_sysfs(os.path.join(hwmon_root, hw, 'temp1_input'))
+                if t is not None and temp is None:
+                    temp = round(_to_int(t, 0) / 1000.0, 1)
+                p = _read_sysfs(os.path.join(hwmon_root, hw, 'power1_average'))
+                if p is not None and power is None:
+                    power = round(_to_int(p, 0) / 1000000.0, 1)
+        except OSError:
+            pass
+        product = _read_sysfs(os.path.join(dev, 'product_name'))
+        vendor_id = (_read_sysfs(os.path.join(dev, 'vendor')) or '').lower()
+        if product:
+            label = product
+            vendor = _gpu_vendor(label)
+        else:
+            label = ('AMD Radeon GPU (' + name + ')') if vendor_id == '0x1002' else ('GPU (' + name + ')')
+            vendor = 'amd' if vendor_id == '0x1002' else 'unknown'
+        gpus.append({
+            'index': len(gpus),
+            'name': label,
+            'vendor': vendor,
+            'source': 'sysfs',
+            'util': _to_float(busy),
+            'memUsedMB': round(used_b / 1048576.0, 1) if total_b else None,
+            'memTotalMB': round(total_b / 1048576.0) if total_b else None,
+            'temp': temp,
+            'power': power,
+        })
+    return gpus or None
+
+
+def _query_gpus():
+    """按可用性依次尝试：nvidia-smi → Windows 注册表/CIM → Linux sysfs。"""
+    gpus = _query_nvidia_smi()
+    if gpus:
+        return gpus
+    if os.name == 'nt':
+        win, _err = _query_gpu_windows()
+        if win:
+            return win
+    else:
+        sysfs = _query_gpu_sysfs()
+        if sysfs:
+            return sysfs
+    return None
+
+
+def _sample_gpu(now):
+    if now - _GPU_STATE.get('ts', 0.0) < _GPU_STATE.get('ttl', 0.0):
+        return _GPU_STATE.get('data')
+    data = _query_gpus()
+    ttl = MONITOR_GPU_FAIL_TTL
+    if data:
+        ttl = MONITOR_GPU_TTL
+        first = data[0] if isinstance(data[0], dict) else {}
+        if first.get('source') == 'windows-cim':
+            # PowerShell 启动有开销，降低刷新频率
+            ttl = MONITOR_GPU_WIN_TTL
+    _GPU_STATE.update({'ts': now, 'data': data, 'ttl': ttl})
+    return data
+
+
+def _system_uptime(now):
+    if _psutil is not None:
+        try:
+            return round(now - _psutil.boot_time(), 1)
+        except Exception:
+            pass
+    try:
+        with open('/proc/uptime', 'r', encoding='ascii') as f:
+            return round(float(f.read().split()[0]), 1)
+    except Exception:
+        pass
+    if os.name == 'nt':
+        try:
+            import ctypes
+            return round(ctypes.windll.kernel32.GetTickCount64() / 1000.0, 1)
+        except Exception:
+            pass
+    return round(now - START_TIME, 1)
+
+
+# -------- 判题统计（按提交记录汇总，带 15 秒缓存） --------
+def _submission_stats():
+    now = time.time()
+    if now - _SUB_STATS.get('ts', 0.0) < 15 and _SUB_STATS.get('data') is not None:
+        return _SUB_STATS['data']
+
+    subs = load_json(SUBMISSIONS_FILE, [])
+    if not isinstance(subs, list):
+        subs = []
+    today = datetime.date.today().isoformat()
+    per_user = {}
+    for s in subs:
+        if not isinstance(s, dict):
+            continue
+        uid = s.get('userId')
+        if uid is None:
+            continue
+        bucket = per_user.setdefault(uid, {'todaySubs': 0, 'accepted': set()})
+        if str(s.get('createdAt', '')).startswith(today):
+            bucket['todaySubs'] += 1
+        if s.get('status') == 'Accepted':
+            bucket['accepted'].add(str(s.get('problemId')))
+    data = {
+        uid: {'todaySubs': v['todaySubs'], 'solved': len(v['accepted'])}
+        for uid, v in per_user.items()
+    }
+    _SUB_STATS.update({'ts': now, 'data': data})
+    return data
+
+
+def invalidate_submission_stats():
+    """提交记录变化后立刻失效缓存，避免管理员看到的统计滞后。"""
+    _SUB_STATS['ts'] = 0.0
+
+
+# -------- 汇总 --------
+def _collect_system(now):
+    host = _host_info()
+    cpu = _sample_cpu()
+    try:
+        load = [round(x, 2) for x in os.getloadavg()]
+    except Exception:
+        load = None
+    return {
+        'hostname': host.get('hostname', ''),
+        'os': host.get('os', ''),
+        'kernel': host.get('kernel', ''),
+        'cpuModel': host.get('cpuModel', ''),
+        'python': host.get('python', ''),
+        'pid': os.getpid(),
+        'threads': threading.active_count(),
+        'startedAt': START_TIME,
+        'uptime': _system_uptime(now),
+        'processUptime': round(now - START_TIME, 1),
+        'cpu': cpu,
+        'load': load,
+        'memory': _sample_memory(),
+        'disk': _sample_disk(),
+        'network': _sample_network(),
+        'gpu': _sample_gpu(now),
+    }
+
+
+def build_monitor_payload():
+    """组装 /admin/monitor 的返回内容：服务器指标 + 判题队列 + 在线状态 + 动态。"""
+    now = time.time()
+    with _MONITOR_LOCK:
+        system = _collect_system(now)
+
+    stats = _submission_stats()
+    users = load_json(USERS_FILE, [])
+    if not isinstance(users, list):
+        users = []
+    with _PRESENCE_LOCK:
+        presence = {k: dict(v) for k, v in _PRESENCE.items()}
+    with _EVENT_LOCK:
+        events = list(_EVENT_LOG)[-EVENTS_PAYLOAD_LIMIT:]
+
+    counts = {'online': 0, 'idle': 0, 'offline': 0}
+    online_users = []
+    known_ids = set()
+    for u in users:
+        if not isinstance(u, dict):
+            continue
+        uid = u.get('id')
+        known_ids.add(uid)
+        p = presence.get(uid)
+        if u.get('isBanned'):
+            state_name = 'offline'
+        elif p:
+            age = now - p.get('lastSeen', 0)
+            if age <= PRESENCE_ONLINE_SECONDS:
+                state_name = 'online'
+            elif age <= PRESENCE_IDLE_SECONDS:
+                state_name = 'idle'
+            else:
+                state_name = 'offline'
+        else:
+            state_name = 'offline'
+        counts[state_name] += 1
+        st = stats.get(uid) or {}
+        online_users.append({
+            'id': uid,
+            'username': u.get('username', ''),
+            'state': state_name,
+            'ip': (p or {}).get('ip', '') if state_name != 'offline' else '',
+            'page': (p or {}).get('page', '') if state_name != 'offline' else '',
+            'lastSeen': (p or {}).get('lastSeen'),
+            'todaySubs': st.get('todaySubs', 0),
+            'solved': st.get('solved', 0),
+        })
+
+    return {
+        'ts': now,
+        'server': system,
+        'judge': JUDGE_QUEUE.snapshot(),
+        'online': {'counts': counts, 'users': online_users},
+        'events': events,
+        'submissions': {
+            'today': sum((v.get('todaySubs', 0) for v in stats.values()), 0),
+        },
+    }
+
+
+# 判题状态到动态类型的映射，供事件流着色
+JUDGE_STATUS_EVENTS = {
+    'Accepted': 'accept',
+    'Wrong Answer': 'wrong',
+    'Time Limit Exceeded': 'tle',
+    'Compile Error': 'wrong',
+    'Runtime Error': 'wrong',
+    'Output Limit Exceeded': 'wrong',
+    'Memory Limit Exceeded': 'wrong',
+    'System Error': 'system',
+}
 
 
 # ============================================================
@@ -980,9 +2489,35 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _client_ip(self):
+        try:
+            return self.client_address[0] if self.client_address else ''
+        except Exception:
+            return ''
+
+    def _page_label(self):
+        """推断用户当前所在页面：优先用前端上报的 X-WOJ-Page 头，否则按接口路径归类。"""
+        raw = self.headers.get('X-WOJ-Page')
+        if raw:
+            try:
+                label = urllib.parse.unquote(raw).strip()
+            except Exception:
+                label = ''
+            if label:
+                return label[:40]
+        try:
+            path = urllib.parse.urlparse(self.path).path
+        except Exception:
+            return ''
+        return PAGE_LABELS.get(path, '')
+
     def _current_user(self):
         token = self._read_cookie_token()
-        return user_from_token(token)
+        user = user_from_token(token)
+        if user and not user.get('isBanned'):
+            # 任何带会话的 API 调用都算一次活动，用于在线状态统计
+            touch_presence(user, page=self._page_label(), ip=self._client_ip())
+        return user
 
     # -------- OPTIONS --------
     def do_OPTIONS(self):
@@ -996,7 +2531,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Vary', 'Origin')
         self.send_header('Content-Length', '0')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-WOJ-Page')
         self.end_headers()
 
     # -------- GET --------
@@ -1021,6 +2556,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_tags()
         if path == '/users':
             return self._handle_users()
+        if path == '/admin/monitor':
+            return self._handle_admin_monitor()
+
+        # 轻量心跳：带上 Cookie 时顺便刷新在线状态，用于前端保活
+        if path == '/ping':
+            return self._handle_ping()
 
         if path in ('/', ''):
             path = '/index.html'
@@ -1098,6 +2639,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, safe)
 
     def _handle_problems(self):
+        # 题库是公开接口，但用户若带会话就顺便刷新在线状态（当前页面=题库列表）
+        self._current_user()
         self._send_json(200, scan_problems())
 
     def _handle_submissions(self):
@@ -1137,6 +2680,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, items)
 
     def _handle_tags(self):
+        self._current_user()
         tags = load_json(TAGS_FILE, [])
         if not isinstance(tags, list):
             tags = []
@@ -1152,6 +2696,20 @@ class Handler(BaseHTTPRequestHandler):
         safe = [{k: v for k, v in u.items() if k != 'password'}
                 for u in users if isinstance(u, dict)]
         self._send_json(200, safe)
+
+    def _handle_ping(self):
+        user = self._current_user()
+        self._send_json(200, {
+            'ok': True,
+            'ts': time.time(),
+            'online': bool(user) and not user.get('isBanned'),
+        })
+
+    def _handle_admin_monitor(self):
+        user = self._current_user()
+        if not user or not user.get('isAdmin') or user.get('isBanned'):
+            return self._send_error_json(403, '权限不足')
+        self._send_json(200, build_monitor_payload())
 
     def _handle_login(self, data):
         ip = self.client_address[0] if self.client_address else 'unknown'
@@ -1201,6 +2759,8 @@ class Handler(BaseHTTPRequestHandler):
             update_json(USERS_FILE, [], migrate)
 
         token = create_token(user['id'])
+        touch_presence(user, page='登录', ip=ip)
+        push_event('login', f"登录了系统（{ip or '本机'}）", user=user)
         safe = {k: v for k, v in user.items() if k != 'password'}
         self._send_json(
             200, safe,
@@ -1209,6 +2769,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle_logout(self):
         token = self._read_cookie_token()
+        if token:
+            entry = load_json(TOKENS_FILE, {}).get(token)
+            if isinstance(entry, dict):
+                clear_presence(entry.get('userId'))
         revoke_token(token)
         self._send_json(
             200,
@@ -1252,6 +2816,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             return self._send_error_json(400, str(e))
 
+        push_event('register', f'注册了新账号 {username}', user=username)
         self._send_json(200, {'message': '注册成功'})
 
     def _handle_submit(self, data):
@@ -1284,26 +2849,46 @@ class Handler(BaseHTTPRequestHandler):
             meta = {}
         time_limit = clamp_time_limit(meta.get('timeLimit', 2000))
 
-        # 判题限并发；判题期间让出 HTTP 并发槽位，避免拖垮其他接口
-        JUDGE_SEMAPHORE.acquire()
+        lang_label = 'Python' if language in ('python', 'py') else 'C++'
+        problem_title = meta.get('title', '')
+        push_event(
+            'submit',
+            f"提交 #{problem_id} {problem_title}（{lang_label}）",
+            user=user,
+        )
+
+        # 判题限并发；等待与判题期间都让出 HTTP 并发槽位，
+        # 避免排队请求占满线程池、把其他接口一起堵住。
+        server = self.server
+        release_slot = getattr(server, 'release_request_slot', None)
+        acquire_slot = getattr(server, 'acquire_request_slot', None)
+        if release_slot:
+            release_slot()
         try:
-            server = self.server
-            release_slot = getattr(server, 'release_request_slot', None)
-            acquire_slot = getattr(server, 'acquire_request_slot', None)
-            if release_slot:
-                release_slot()
+            job_id = JUDGE_QUEUE.enter({
+                'userId': user['id'],
+                'username': user.get('username', ''),
+                'problemId': problem_id,
+                'problemTitle': problem_title,
+                'lang': language,
+            })
             try:
                 status, detail = judge_submission(
                     code, language, problem_dir, time_limit
                 )
             finally:
-                if acquire_slot:
-                    acquire_slot()
+                JUDGE_QUEUE.leave(job_id)
         finally:
-            JUDGE_SEMAPHORE.release()
+            if acquire_slot:
+                acquire_slot()
 
         log_judge(user['id'], user.get('username', ''), problem_id,
                   language, status, detail)
+        push_event(
+            JUDGE_STATUS_EVENTS.get(status, 'system'),
+            f"提交 #{problem_id} {problem_title}，评测结果 {status}",
+            user=user,
+        )
 
         try:
             stored_pid = int(problem_id)
@@ -1325,6 +2910,7 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         update_json(SUBMISSIONS_FILE, [], add_sub)
+        invalidate_submission_stats()
         self._send_json(200, {'status': status, 'detail': detail})
 
     def _handle_create_user(self, data):
@@ -1369,6 +2955,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             return self._send_error_json(400, str(e))
 
+        push_event('system', f'创建了用户 {username}', user=user)
         safe = {k: v for k, v in new_holder.items() if k != 'password'}
         self._send_json(200, safe)
 
@@ -1393,6 +2980,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise PermissionError('不能操作管理员')
             target['isBanned'] = not target.get('isBanned', False)
             result['isBanned'] = target['isBanned']
+            result['username'] = target.get('username', '')
 
         try:
             update_json(USERS_FILE, [], toggle)
@@ -1401,6 +2989,12 @@ class Handler(BaseHTTPRequestHandler):
         except PermissionError as e:
             return self._send_error_json(403, str(e))
 
+        target_name = result.get('username') or str(target_id)
+        push_event(
+            'ban',
+            ('封禁了用户 ' if result['isBanned'] else '解封了用户 ') + target_name,
+            user=user,
+        )
         self._send_json(200, {'message': '操作成功', 'isBanned': result['isBanned']})
 
     def _handle_add_problem(self, data):
@@ -1469,6 +3063,7 @@ class Handler(BaseHTTPRequestHandler):
                 shutil.rmtree(pdir, ignore_errors=True)
                 return self._send_error_json(500, f'创建失败: {e}')
 
+        push_event('system', f'添加了题目 #{new_id} {title}', user=user)
         self._send_json(200, {'id': new_id, 'message': '题目创建成功'})
 
     def _handle_delete_problem(self, data):
@@ -1501,6 +3096,7 @@ class Handler(BaseHTTPRequestHandler):
                 ]
 
             update_json(SUBMISSIONS_FILE, [], remove_subs)
+            invalidate_submission_stats()
         except Exception as e:
             try:
                 os.replace(trash, pdir)
@@ -1513,6 +3109,7 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as e:
             return self._send_error_json(500, f'题目已移除，但临时目录清理失败: {e}')
 
+        push_event('system', f'删除了题目 #{pid_num}', user=user)
         self._send_json(200, {'message': '删除成功'})
 
     def _handle_add_tag(self, data):
@@ -1536,6 +3133,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             return self._send_error_json(400, str(e))
 
+        push_event('system', f'添加了标签「{tag}」', user=user)
         self._send_json(200, {'message': '添加成功'})
 
     def _handle_delete_tag(self, data):
@@ -1595,6 +3193,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return self._send_error_json(500, f'标签清理失败: {e}')
 
+        push_event('system', f'删除了标签「{tag}」', user=user)
         self._send_json(200, {
             'message': '删除成功',
             'affectedProblems': len(changed),
@@ -1604,8 +3203,61 @@ class Handler(BaseHTTPRequestHandler):
 # ============================================================
 # 10. 入口
 # ============================================================
+def print_gpu_debug():
+    """命令行诊断：python judge_server.py --gpu-debug"""
+    print('系统:', platform.platform())
+    print('Python:', sys.version.split()[0], '|', platform.architecture()[0])
+    print('powershell:', _powershell_exe() or '未找到')
+    if os.name != 'nt':
+        print('提示: GPU 自动采集仅针对 Windows；当前系统尝试 nvidia-smi / sysfs')
+        print('结果:', json.dumps(_query_gpus(), ensure_ascii=False))
+        return
+
+    reg = _enum_windows_gpu_registry()
+    print('\n[1] 注册表枚举到的显示适配器 (%d):' % len(reg))
+    for a in reg:
+        print('   -', a['name'], '| VRAM:', round((a['vram'] or 0) / 1048576.0, 1), 'MB')
+
+    t0 = time.time()
+    text, err = _run_powershell(_WIN_GPU_PS, timeout=15)
+    elapsed = round(time.time() - t0, 2)
+    print('\n[2] PowerShell + CIM 查询耗时: %ss' % elapsed)
+    if err:
+        print('    错误:', err)
+    if text:
+        print('    原始输出长度:', len(text))
+        try:
+            info = json.loads(text)
+            print('    adapters:', len(_as_list(info.get('adapters'))),
+                  '| engines:', len(_as_list(info.get('engines'))),
+                  '| memory:', len(_as_list(info.get('memory'))),
+                  '| regs:', len(_as_list(info.get('regs'))))
+        except Exception as e:
+            print('    JSON 解析失败:', e)
+            print('    输出片段:', text[:500])
+
+    gpus = _parse_windows_gpu(
+        json.loads(text) if text else {}, reg_adapters=reg)
+    print('\n[3] 最终返回:')
+    print(json.dumps(gpus, ensure_ascii=False, indent=2))
+
+    # 直接展示 Win32_VideoController 的原始信息，方便排查驱动异常
+    raw, raw_err = _run_powershell(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        "Get-CimInstance Win32_VideoController | "
+        "Select-Object Name,AdapterRAM,DriverVersion,Status | ConvertTo-Json -Compress -Depth 3",
+        timeout=10,
+    )
+    print('\n[4] Win32_VideoController:')
+    print('   ', raw if raw else ('失败: ' + raw_err))
+
+
 def main():
     global config, GPP_PATH, PYTHON_PATH
+
+    if '--gpu-debug' in sys.argv:
+        print_gpu_debug()
+        return
 
     config = load_config()
     GPP_PATH = config.get('gpp')
@@ -1615,6 +3267,15 @@ def main():
         GPP_PATH = None
     if PYTHON_PATH and not os.path.exists(PYTHON_PATH):
         PYTHON_PATH = None
+
+    # 老配置可能还指向 MinGW 4.8.1 之类的旧编译器，自动切到本机支持 C++14 的新版
+    if not GPP_PATH:
+        GPP_PATH = find_gpp()
+    elif not _gpp_supports_std(GPP_PATH, '-std=c++14'):
+        better = find_gpp()
+        if better and better != GPP_PATH and _gpp_supports_std(better, '-std=c++14'):
+            print(f"[init] 配置的 g++ 版本过旧，已自动切换为: {better}")
+            GPP_PATH = better
 
     if not GPP_PATH and not PYTHON_PATH:
         print()
@@ -1660,6 +3321,8 @@ def main():
         port = 8000
 
     host = '0.0.0.0'
+
+    push_event('system', f'judge_server 启动，监听 :{port}')
 
     server = LimitedThreadingHTTPServer((host, port), Handler)
     print(f"  服务已启动: http://127.0.0.1:{port}")

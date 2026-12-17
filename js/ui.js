@@ -18,6 +18,7 @@ export function confirmDialog(message) {
         root.innerHTML = `
             <div class="modal-mask">
                 <div class="modal">
+                    <img src="assets/icons/icon-pending.svg" alt="" class="modal-icon" />
                     <h3>确认操作</h3>
                     <p>${escapeHtml(message)}</p>
                     <div class="actions">
@@ -38,28 +39,48 @@ export function confirmDialog(message) {
     });
 }
 
+function currentRoute() {
+    const raw = location.hash.replace(/^#\/?/, '');
+    const name = raw.split('/')[0] || 'problems';
+    if (name === 'problem') return 'problems';
+    return name;
+}
+
 export function renderNav() {
     const nav = document.getElementById('navActions');
     if (!nav) return;
+    const route = currentRoute();
 
     if (store.isLoggedIn()) {
         const u = store.currentUser;
-        let buttons = `
-            <span class="user-info">
-                <img src="assets/icons/icon-user.svg" alt="" />
-                ${escapeHtml(u.username)}${u.isAdmin ? ' (管理员)' : ''}
-            </span>
-            <a href="#/problems" class="btn btn-outline btn-sm">题库</a>
+        const link = (name, href, icon, label) => `
+            <a href="${href}" class="nav-link ${route === name ? 'active' : ''}">
+                <img src="assets/icons/${icon}" alt="" />${label}
+            </a>
         `;
+        let links = link('problems', '#/problems', 'icon-problems.svg', '题库');
+        links += link('submissions', '#/submissions', 'icon-history.svg', '记录');
+        links += link('profile', '#/profile', 'icon-user.svg', '进度');
         if (u.isAdmin) {
-            buttons += `<a href="back_platform.html" class="btn btn-outline btn-sm">管理</a>`;
+            links += `
+                <a href="back_platform.html" class="nav-link">
+                    <img src="assets/icons/icon-admin.svg" alt="" />管理
+                </a>
+            `;
         }
-        buttons += `
-            <a href="#/submissions" class="btn btn-outline btn-sm">记录</a>
-            <a href="#/profile" class="btn btn-outline btn-sm">进度</a>
-            <button class="btn btn-danger btn-sm" id="navLogout">退出</button>
+        nav.innerHTML = `
+            <nav class="nav-links" aria-label="主导航">${links}</nav>
+            <div class="nav-user">
+                <span class="user-info">
+                    <img src="assets/icons/icon-user.svg" alt="" class="avatar" />
+                    <span class="user-name">${escapeHtml(u.username)}</span>
+                    ${u.isAdmin ? '<span class="admin-tag">管理员</span>' : ''}
+                </span>
+                <button class="btn btn-ghost btn-sm nav-logout" id="navLogout">
+                    <img src="assets/icons/icon-logout.svg" alt="" class="btn-icon" />退出
+                </button>
+            </div>
         `;
-        nav.innerHTML = buttons;
         nav.querySelector('#navLogout').onclick = async () => {
             if (await confirmDialog('确定要退出吗？')) {
                 try {
@@ -74,8 +95,12 @@ export function renderNav() {
         };
     } else {
         nav.innerHTML = `
-            <a href="#/login" class="btn btn-primary">登录</a>
-            <a href="#/register" class="btn btn-outline">注册</a>
+            <a href="#/register" class="btn btn-outline">
+                <img src="assets/icons/icon-register.svg" alt="" class="btn-icon" />注册
+            </a>
+            <a href="#/login" class="btn btn-primary">
+                <img src="assets/icons/icon-login.svg" alt="" class="btn-icon" />登录
+            </a>
         `;
     }
 }
@@ -89,15 +114,16 @@ export function setAuthMsg(el, msg, type) {
 export function loadingHtml(text = '加载中...') {
     return `
         <div class="loading">
-            <div class="spinner"></div>
+            <img src="assets/icons/icon-pending.svg" alt="" class="loading-icon" />
             <div>${escapeHtml(text)}</div>
         </div>
     `;
 }
 
-export function emptyHtml(title, subtitle = '') {
+export function emptyHtml(title, subtitle = '', icon = 'icon-problems.svg') {
     return `
         <div class="empty-state">
+            <img src="assets/icons/${escapeHtml(icon)}" alt="" class="empty-art" />
             <h3>${escapeHtml(title)}</h3>
             ${subtitle ? `<p>${escapeHtml(subtitle)}</p>` : ''}
         </div>

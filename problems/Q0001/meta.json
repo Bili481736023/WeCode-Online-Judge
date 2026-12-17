@@ -1,0 +1,12 @@
+{
+  "title": "你好世界",
+  "difficulty": "入门",
+  "category": "输出",
+  "description": "输出一个HelloWorld",
+  "exampleInput": "无",
+  "exampleOutput": "HelloWorld",
+  "tags": [
+    "输出"
+  ],
+  "timeLimit": 2000
+}

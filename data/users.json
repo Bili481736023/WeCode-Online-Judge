@@ -1,0 +1,20 @@
+[
+  {
+    "id": 1,
+    "username": "admin",
+    "password": "pbkdf2_sha256$200000$084c8aaab2f9376566f77eb484f0d283$3d29e0d1d758d5ea465994bb3e264a23ad57d68ca73913856d9b85d103e6bac0",
+    "email": "",
+    "isAdmin": true,
+    "isBanned": false,
+    "createdAt": "2026-12-17T20:13:00.115864"
+  },
+  {
+    "id": 2,
+    "username": "小明",
+    "password": "pbkdf2_sha256$200000$85e6de4221925f5c22dddc118e17cda7$6a507ba475569cfe7b4433c0b99aade9e67d1b9f632169002ffa3d44c7ceafb4",
+    "email": "",
+    "isAdmin": false,
+    "isBanned": false,
+    "createdAt": "2026-12-17T20:15:29.328489"
+  }
+]
