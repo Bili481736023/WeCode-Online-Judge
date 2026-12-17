@@ -1,3 +1,0 @@
-[2026-12-17 20:15:38] uid=2 (小明) problem=1 lang=cpp status=Compile Error detail=g++.exe: error: unrecognized command line option '-std=c++14'
-[2026-12-17 20:40:07] uid=2 (小明) problem=1 lang=cpp status=Wrong Answer detail=测试点 1 答案错误
-[2026-12-17 20:41:04] uid=2 (小明) problem=1 lang=cpp status=Accepted detail=通过 1 个测试点
