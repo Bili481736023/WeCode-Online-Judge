@@ -27,7 +27,7 @@ async function onLogin(e) {
         // Cookie 已由后端 Set-Cookie 下发，这里只保存内存用户信息
         store.setUser(user);
         toast('登录成功', 'success');
-        location.hash = '#/problems';
+        location.hash = '#/home';
     } catch (err) {
         setAuthMsg(msgEl, err.message, 'error');
     }

@@ -57,6 +57,42 @@ SUBMISSIONS_FILE = os.path.join(DATA_DIR, 'submissions.json')
 TAGS_FILE = os.path.join(DATA_DIR, 'tags.json')
 TOKENS_FILE = os.path.join(DATA_DIR, 'tokens.json')
 JUDGE_LOG_FILE = os.path.join(LOGS_DIR, 'judge.log')
+TRAININGS_FILE = os.path.join(DATA_DIR, 'trainings.json')
+CONTESTS_FILE = os.path.join(DATA_DIR, 'contests.json')
+DISCUSSIONS_FILE = os.path.join(DATA_DIR, 'discussions.json')
+ARTICLES_FILE = os.path.join(DATA_DIR, 'articles.json')
+CHECKINS_FILE = os.path.join(DATA_DIR, 'checkins.json')
+SETTINGS_FILE = os.path.join(DATA_DIR, 'settings.json')
+
+FEATURE_KEYS = ('checkin', 'trainings', 'contests', 'discussions', 'articles')
+FEATURE_LABELS = {
+    'checkin': '签到',
+    'trainings': '训练题单',
+    'contests': '比赛',
+    'discussions': '讨论区',
+    'articles': '文章广场',
+}
+CONTENT_FILE_MAP = {
+    'trainings': TRAININGS_FILE,
+    'contests': CONTESTS_FILE,
+    'discussions': DISCUSSIONS_FILE,
+    'articles': ARTICLES_FILE,
+}
+CONTENT_LABELS = {'trainings': '题单', 'contests': '比赛', 'discussions': '讨论', 'articles': '文章'}
+
+DEFAULT_SETTINGS = {
+    'features': {k: True for k in FEATURE_KEYS},
+    'announcement': {
+        'items': [
+            {'text': '题库使用说明', 'link': '#/problems'},
+            {'text': '训练题单怎么用', 'link': '#/trainings'},
+            {'text': '比赛与时间规则', 'link': '#/contests'},
+            {'text': '讨论区发帖规范', 'link': '#/discussions'},
+            {'text': '文章广场投稿说明', 'link': '#/articles'},
+        ],
+        'note': '提交后通常 1–2 秒内给出评测结果',
+    },
+}
 
 STATIC_ALLOWED_FILES = {'index.html', 'back_platform.html'}
 STATIC_ALLOWED_DIRS = ('css/', 'js/', 'assets/')
@@ -223,6 +259,48 @@ def _one_line(s, limit=None):
 def _str_field(data, key, default=''):
     v = data.get(key, default)
     return v if isinstance(v, str) else default
+
+
+def _valid_announcement_link(link):
+    if not link:
+        return True
+    return link.startswith('#/') or link.startswith('http://') or link.startswith('https://')
+
+
+def _normalize_settings(raw):
+    raw = raw if isinstance(raw, dict) else {}
+    fr = raw.get('features') if isinstance(raw.get('features'), dict) else {}
+    features = {k: (bool(fr[k]) if k in fr else True) for k in FEATURE_KEYS}
+
+    ann = raw.get('announcement') if isinstance(raw.get('announcement'), dict) else None
+    if ann is None:
+        announcement = copy.deepcopy(DEFAULT_SETTINGS['announcement'])
+    else:
+        items = []
+        raw_items = ann.get('items')
+        if isinstance(raw_items, list):
+            for it in raw_items[:12]:
+                if not isinstance(it, dict):
+                    continue
+                text = str(it.get('text') or '').strip()[:100]
+                if not text:
+                    continue
+                link = str(it.get('link') or '').strip()[:200]
+                if not _valid_announcement_link(link):
+                    link = ''
+                items.append({'text': text, 'link': link})
+        note = str(ann.get('note') or '').strip()[:200]
+        announcement = {'items': items, 'note': note}
+
+    return {'features': features, 'announcement': announcement}
+
+
+def load_settings():
+    return _normalize_settings(load_json(SETTINGS_FILE, {}))
+
+
+def feature_enabled(key):
+    return bool(load_settings()['features'].get(key, True))
 
 
 def _valid_email(email):
@@ -689,6 +767,14 @@ def init_data():
     if not os.path.exists(TOKENS_FILE):
         save_json(TOKENS_FILE, {})
 
+    for extra_file in (TRAININGS_FILE, CONTESTS_FILE, DISCUSSIONS_FILE, ARTICLES_FILE):
+        if not os.path.exists(extra_file):
+            save_json(extra_file, [])
+    if not os.path.exists(CHECKINS_FILE):
+        save_json(CHECKINS_FILE, {})
+    if not os.path.exists(SETTINGS_FILE):
+        save_json(SETTINGS_FILE, DEFAULT_SETTINGS)
+
     if admin_pass_plain:
         config['admin']['password'] = ''
         save_json(CONFIG_FILE, config)
@@ -738,6 +824,25 @@ def find_problem_dir(problem_id):
     return None
 
 
+def _normalize_samples(meta):
+    """读取题目样例，兼容旧版只有 exampleInput / exampleOutput 的数据。"""
+    raw = meta.get('samples')
+    samples = []
+    if isinstance(raw, list):
+        for s in raw:
+            if isinstance(s, dict):
+                samples.append({
+                    'input': s.get('input', '') if isinstance(s.get('input', ''), str) else '',
+                    'output': s.get('output', '') if isinstance(s.get('output', ''), str) else '',
+                })
+    if not samples:
+        ex_in = meta.get('exampleInput', '') if isinstance(meta.get('exampleInput', ''), str) else ''
+        ex_out = meta.get('exampleOutput', '') if isinstance(meta.get('exampleOutput', ''), str) else ''
+        if ex_in or ex_out:
+            samples = [{'input': ex_in, 'output': ex_out}]
+    return samples
+
+
 def scan_problems():
     result = []
     if not os.path.isdir(PROBLEMS_DIR):
@@ -755,18 +860,145 @@ def scan_problems():
         meta = load_json(meta_path, {})
         if not isinstance(meta, dict):
             meta = {}
+        samples = _normalize_samples(meta)
+        first = samples[0] if samples else {'input': '', 'output': ''}
         result.append({
             'id': num,
             'title': meta.get('title', '未命名题目'),
             'difficulty': meta.get('difficulty', '入门'),
             'category': meta.get('category', '未分类'),
-            'description': meta.get('description', ''),
-            'exampleInput': meta.get('exampleInput', ''),
-            'exampleOutput': meta.get('exampleOutput', ''),
+            'background': meta.get('background', '') if isinstance(meta.get('background', ''), str) else '',
+            'description': meta.get('description', '') if isinstance(meta.get('description', ''), str) else '',
+            'inputFormat': meta.get('inputFormat', '') if isinstance(meta.get('inputFormat', ''), str) else '',
+            'outputFormat': meta.get('outputFormat', '') if isinstance(meta.get('outputFormat', ''), str) else '',
+            'hint': meta.get('hint', '') if isinstance(meta.get('hint', ''), str) else '',
+            'samples': samples,
+            'exampleInput': meta.get('exampleInput', first.get('input', '')),
+            'exampleOutput': meta.get('exampleOutput', first.get('output', '')),
             'tags': meta.get('tags', []),
             'timeLimit': clamp_time_limit(meta.get('timeLimit', 2000)),
         })
     return result
+
+
+def _next_id(items):
+    best = 0
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict):
+            try:
+                best = max(best, int(item.get('id', 0)))
+            except (TypeError, ValueError):
+                pass
+    return best + 1
+
+
+def _clean_problem_ids(raw, require_non_empty=True):
+    """把前端传来的题号列表整理成去重后的整数列表，并确认题目存在。"""
+    if not isinstance(raw, list):
+        raise ValueError('题目列表格式不正确')
+    ids = []
+    seen = set()
+    for v in raw:
+        try:
+            num = int(v)
+        except (TypeError, ValueError):
+            continue
+        if num > 0 and num not in seen:
+            seen.add(num)
+            ids.append(num)
+    if require_non_empty and not ids:
+        raise ValueError('请至少选择一道题目')
+    existing = {p['id'] for p in scan_problems()}
+    ids = [i for i in ids if i in existing]
+    if require_non_empty and not ids:
+        raise ValueError('所选题目不存在')
+    return ids
+
+
+def _checkin_status(user_id):
+    today = datetime.date.today()
+    today_s = today.isoformat()
+    data = load_json(CHECKINS_FILE, {})
+    if not isinstance(data, dict):
+        data = {}
+    raw = data.get(str(user_id), [])
+    dates = sorted({str(d) for d in raw if isinstance(d, str)}) if isinstance(raw, list) else []
+    date_set = set(dates)
+    checked = today_s in date_set
+    cursor = today if checked else today - datetime.timedelta(days=1)
+    streak = 0
+    while cursor.isoformat() in date_set:
+        streak += 1
+        cursor -= datetime.timedelta(days=1)
+    return {
+        'checkedInToday': checked,
+        'streak': streak,
+        'total': len(dates),
+        'today': today_s,
+        'dates': sorted(date_set)[-30:],
+    }
+
+
+def _clean_samples(raw):
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError('样例格式不正确')
+    if len(raw) > 20:
+        raise ValueError('样例组最多 20 组')
+    out = []
+    for s in raw:
+        if not isinstance(s, dict):
+            continue
+        inp = s.get('input', '') if isinstance(s.get('input', ''), str) else ''
+        outp = s.get('output', '') if isinstance(s.get('output', ''), str) else ''
+        if not inp.strip() and not outp.strip():
+            continue
+        out.append({'input': inp, 'output': outp})
+    return out
+
+
+def _clean_testcases(raw):
+    if not isinstance(raw, list):
+        raise ValueError('测试数据格式不正确')
+    if len(raw) > 100:
+        raise ValueError('测试点最多 100 个')
+    out = []
+    for tc in raw:
+        if not isinstance(tc, dict):
+            continue
+        inp = tc.get('input', '') if isinstance(tc.get('input', ''), str) else ''
+        outp = tc.get('output', '') if isinstance(tc.get('output', ''), str) else ''
+        out.append({'input': inp, 'output': outp})
+    if not out:
+        raise ValueError('至少需要一个测试点')
+    return out
+
+
+def _read_testcases(pdir):
+    tc_dir = os.path.join(pdir, 'testcases')
+    if not os.path.isdir(tc_dir):
+        return []
+    names = []
+    for name in os.listdir(tc_dir):
+        if name.endswith('.in'):
+            stem = name[:-3]
+            if stem.isdigit():
+                names.append(int(stem))
+    out = []
+    for num in sorted(names)[:100]:
+        try:
+            with open(os.path.join(tc_dir, f'{num}.in'), 'r', encoding='utf-8', errors='replace') as f:
+                inp = f.read()
+        except OSError:
+            inp = ''
+        try:
+            with open(os.path.join(tc_dir, f'{num}.out'), 'r', encoding='utf-8', errors='replace') as f:
+                outp = f.read()
+        except OSError:
+            outp = ''
+        out.append({'input': inp, 'output': outp})
+    return out
 
 
 # ============================================================
@@ -1272,6 +1504,13 @@ PAGE_LABELS = {
     '/submit': '提交代码',
     '/users': '管理后台',
     '/admin/monitor': '管理后台 · 系统监控',
+    '/settings': '管理后台 · 系统设置',
+    '/admin/content': '管理后台 · 内容管理',
+    '/trainings': '训练题单',
+    '/contests': '比赛',
+    '/discussions': '讨论区',
+    '/articles': '文章广场',
+    '/checkin': '主页 · 签到',
 }
 
 _PRESENCE = {}
@@ -2558,6 +2797,36 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_users()
         if path == '/admin/monitor':
             return self._handle_admin_monitor()
+        if path == '/settings':
+            return self._handle_get_settings()
+        if path == '/admin/content':
+            return self._handle_admin_content()
+        if path == '/checkin':
+            return self._handle_checkin_get()
+        if path == '/trainings':
+            return self._handle_trainings()
+        if path == '/contests':
+            return self._handle_contests()
+        if path == '/discussions':
+            return self._handle_discussions()
+        if path == '/articles':
+            return self._handle_articles()
+
+        m = re.match(r'^/admin/problem/(\d+)$', path)
+        if m:
+            return self._handle_admin_problem_detail(int(m.group(1)))
+        m = re.match(r'^/trainings/(\d+)$', path)
+        if m:
+            return self._handle_training_detail(int(m.group(1)))
+        m = re.match(r'^/contests/(\d+)$', path)
+        if m:
+            return self._handle_contest_detail(int(m.group(1)))
+        m = re.match(r'^/discussions/(\d+)$', path)
+        if m:
+            return self._handle_discussion_detail(int(m.group(1)))
+        m = re.match(r'^/articles/(\d+)$', path)
+        if m:
+            return self._handle_article_detail(int(m.group(1)))
 
         # 轻量心跳：带上 Cookie 时顺便刷新在线状态，用于前端保活
         if path == '/ping':
@@ -2618,10 +2887,34 @@ class Handler(BaseHTTPRequestHandler):
             return self._handle_add_problem(data)
         if path == '/delete_problem':
             return self._handle_delete_problem(data)
+        if path == '/update_problem':
+            return self._handle_update_problem(data)
+        if path == '/settings':
+            return self._handle_save_settings(data)
+        if path == '/admin/content/update':
+            return self._handle_admin_content_update(data)
+        if path == '/admin/content/delete':
+            return self._handle_admin_content_delete(data)
+        if path == '/admin/content/delete_reply':
+            return self._handle_admin_delete_reply(data)
         if path == '/add_tag':
             return self._handle_add_tag(data)
         if path == '/delete_tag':
             return self._handle_delete_tag(data)
+        if path == '/checkin':
+            return self._handle_checkin_post()
+        if path == '/trainings':
+            return self._handle_create_training(data)
+        if path == '/contests':
+            return self._handle_create_contest(data)
+        if path == '/discussions':
+            return self._handle_create_discussion(data)
+        if path == '/articles':
+            return self._handle_create_article(data)
+
+        m = re.match(r'^/discussions/(\d+)/reply$', path)
+        if m:
+            return self._handle_reply_discussion(int(m.group(1)), data)
 
         self._send_error_json(404, 'Not Found')
 
@@ -2710,6 +3003,603 @@ class Handler(BaseHTTPRequestHandler):
         if not user or not user.get('isAdmin') or user.get('isBanned'):
             return self._send_error_json(403, '权限不足')
         self._send_json(200, build_monitor_payload())
+
+    # -------- 系统设置（功能开关 / 首页公告） --------
+    def _handle_get_settings(self):
+        self._send_json(200, load_settings())
+
+    def _handle_save_settings(self, data):
+        user = self._require_admin()
+        if not user:
+            return
+        cur = load_settings()
+        if 'features' in data:
+            fr = data.get('features')
+            if not isinstance(fr, dict):
+                return self._send_error_json(400, '功能开关格式不正确')
+            for key in FEATURE_KEYS:
+                if key in fr:
+                    if not isinstance(fr[key], bool):
+                        return self._send_error_json(400, '功能开关必须是布尔值')
+                    cur['features'][key] = fr[key]
+        if 'announcement' in data:
+            ann = data.get('announcement')
+            if not isinstance(ann, dict):
+                return self._send_error_json(400, '公告格式不正确')
+            raw_items = ann.get('items') or []
+            if not isinstance(raw_items, list):
+                return self._send_error_json(400, '公告条目格式不正确')
+            if len(raw_items) > 12:
+                return self._send_error_json(400, '公告条目最多 12 条')
+            items = []
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                text = _str_field(it, 'text').strip()
+                if not text:
+                    continue
+                if len(text) > 100:
+                    return self._send_error_json(400, '单条公告不能超过 100 个字符')
+                link = _str_field(it, 'link').strip()
+                if link and not _valid_announcement_link(link):
+                    return self._send_error_json(400, '公告链接需以 #/、http:// 或 https:// 开头')
+                if len(link) > 200:
+                    return self._send_error_json(400, '公告链接过长')
+                items.append({'text': text, 'link': link})
+            note = _str_field(ann, 'note').strip()
+            if len(note) > 200:
+                return self._send_error_json(400, '公告提示不能超过 200 个字符')
+            cur['announcement'] = {'items': items, 'note': note}
+        save_json(SETTINGS_FILE, cur)
+        push_event('system', '更新了系统设置', user=user)
+        self._send_json(200, cur)
+
+    # -------- 内容管理（绕过功能开关，便于下架或清理） --------
+    def _handle_admin_content(self):
+        user = self._require_admin()
+        if not user:
+            return
+        out = {}
+        for kind, path in CONTENT_FILE_MAP.items():
+            items = load_json(path, [])
+            if not isinstance(items, list):
+                items = []
+            out[kind] = [x for x in items if isinstance(x, dict)]
+        self._send_json(200, out)
+
+    def _handle_admin_content_delete(self, data):
+        user = self._require_admin()
+        if not user:
+            return
+        kind = _str_field(data, 'type').strip()
+        if kind not in CONTENT_FILE_MAP:
+            return self._send_error_json(400, '不支持的内容类型')
+        try:
+            item_id = int(data.get('id'))
+        except (TypeError, ValueError):
+            return self._send_error_json(400, '缺少有效的条目标识')
+
+        def remove(items):
+            if not isinstance(items, list):
+                raise ValueError('数据异常')
+            for i, x in enumerate(items):
+                if isinstance(x, dict) and x.get('id') == item_id:
+                    return items.pop(i)
+            raise LookupError(CONTENT_LABELS[kind] + '不存在')
+
+        try:
+            removed = update_json(CONTENT_FILE_MAP[kind], [], remove)
+        except LookupError as e:
+            return self._send_error_json(404, str(e))
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+        title = removed.get('title', '') if isinstance(removed, dict) else ''
+        push_event('system', f'删除了{CONTENT_LABELS[kind]}「{_one_line(title, 40)}」', user=user)
+        self._send_json(200, {'message': '删除成功'})
+
+    def _handle_admin_content_update(self, data):
+        user = self._require_admin()
+        if not user:
+            return
+        kind = _str_field(data, 'type').strip()
+        if kind not in CONTENT_FILE_MAP:
+            return self._send_error_json(400, '不支持的内容类型')
+        try:
+            item_id = int(data.get('id'))
+        except (TypeError, ValueError):
+            return self._send_error_json(400, '缺少有效的条目标识')
+
+        def mutate(items):
+            if not isinstance(items, list):
+                raise ValueError('数据异常')
+            target = next((x for x in items if isinstance(x, dict) and x.get('id') == item_id), None)
+            if not target:
+                raise LookupError(CONTENT_LABELS[kind] + '不存在')
+            if 'pinned' in data:
+                target['pinned'] = bool(data.get('pinned'))
+            if 'title' in data:
+                title = _str_field(data, 'title').strip()
+                max_len = 80 if kind == 'trainings' else 100
+                if not title:
+                    raise ValueError('标题不能为空')
+                if len(title) > max_len:
+                    raise ValueError(f'标题不能超过 {max_len} 个字符')
+                target['title'] = title
+            if kind == 'trainings':
+                if 'description' in data:
+                    desc = _str_field(data, 'description').strip()
+                    if len(desc) > 1000:
+                        raise ValueError('题单简介不能超过 1000 个字符')
+                    target['description'] = desc
+                if 'problemIds' in data:
+                    target['problemIds'] = _clean_problem_ids(data.get('problemIds'))
+            elif kind == 'contests':
+                if 'description' in data:
+                    desc = _str_field(data, 'description').strip()
+                    if len(desc) > 2000:
+                        raise ValueError('比赛说明不能超过 2000 个字符')
+                    target['description'] = desc
+                if 'startTime' in data or 'endTime' in data:
+                    start = _parse_iso(_str_field(data, 'startTime').strip())
+                    end = _parse_iso(_str_field(data, 'endTime').strip())
+                    if not start or not end:
+                        raise ValueError('请填写正确的开始和结束时间')
+                    if end <= start:
+                        raise ValueError('结束时间必须晚于开始时间')
+                    target['startTime'] = start.isoformat(timespec='minutes')
+                    target['endTime'] = end.isoformat(timespec='minutes')
+                if 'problemIds' in data:
+                    target['problemIds'] = _clean_problem_ids(data.get('problemIds'))
+            elif kind == 'discussions':
+                if 'content' in data:
+                    content = _str_field(data, 'content').strip()
+                    if not content:
+                        raise ValueError('正文不能为空')
+                    if len(content) > 20000:
+                        raise ValueError('正文不能超过 20000 个字符')
+                    target['content'] = content
+            elif kind == 'articles':
+                if 'content' in data:
+                    content = _str_field(data, 'content').strip()
+                    if not content:
+                        raise ValueError('正文不能为空')
+                    if len(content) > 30000:
+                        raise ValueError('正文不能超过 30000 个字符')
+                    target['content'] = content
+            target['updatedAt'] = now_iso()
+            return target
+
+        try:
+            item = update_json(CONTENT_FILE_MAP[kind], [], mutate)
+        except LookupError as e:
+            return self._send_error_json(404, str(e))
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+        self._send_json(200, item)
+
+    def _handle_admin_delete_reply(self, data):
+        user = self._require_admin()
+        if not user:
+            return
+        try:
+            did = int(data.get('discussionId'))
+            rid = int(data.get('replyId'))
+        except (TypeError, ValueError):
+            return self._send_error_json(400, '缺少有效的条目标识')
+
+        def mutate(items):
+            if not isinstance(items, list):
+                raise ValueError('数据异常')
+            target = next((x for x in items if isinstance(x, dict) and x.get('id') == did), None)
+            if not target:
+                raise LookupError('讨论不存在')
+            replies = target.get('replies')
+            if not isinstance(replies, list):
+                raise LookupError('回复不存在')
+            for i, r in enumerate(replies):
+                if isinstance(r, dict) and r.get('id') == rid:
+                    replies.pop(i)
+                    return target
+            raise LookupError('回复不存在')
+
+        try:
+            update_json(DISCUSSIONS_FILE, [], mutate)
+        except LookupError as e:
+            return self._send_error_json(404, str(e))
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+        push_event('system', f'删除了一条讨论回复（讨论 #{did}）', user=user)
+        self._send_json(200, {'message': '回复已删除'})
+
+    def _require_user(self):
+        user = self._current_user()
+        if not user:
+            self._send_error_json(401, '未登录')
+            return None
+        if user.get('isBanned'):
+            self._send_error_json(403, '账号已被封禁')
+            return None
+        return user
+
+    def _require_admin(self):
+        user = self._require_user()
+        if not user:
+            return None
+        if not user.get('isAdmin'):
+            self._send_error_json(403, '权限不足')
+            return None
+        return user
+
+    def _require_feature(self, key):
+        if feature_enabled(key):
+            return True
+        self._send_error_json(403, FEATURE_LABELS.get(key, '该功能') + '功能已关闭')
+        return False
+
+    # -------- 签到 --------
+    def _handle_checkin_get(self):
+        user = self._require_user()
+        if not user:
+            return
+        if not self._require_feature('checkin'):
+            return
+        self._send_json(200, _checkin_status(user['id']))
+
+    def _handle_checkin_post(self):
+        user = self._require_user()
+        if not user:
+            return
+        if not self._require_feature('checkin'):
+            return
+        today_s = datetime.date.today().isoformat()
+        key = str(user['id'])
+
+        def mutate(data):
+            if not isinstance(data, dict):
+                raise ValueError('签到数据异常')
+            raw = data.get(key, [])
+            dates = {str(d) for d in raw if isinstance(d, str)} if isinstance(raw, list) else set()
+            if today_s in dates:
+                raise ValueError('今天已经签到过了')
+            dates.add(today_s)
+            data[key] = sorted(dates)
+
+        try:
+            update_json(CHECKINS_FILE, {}, mutate)
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+        self._send_json(200, _checkin_status(user['id']))
+
+    # -------- 训练题单 --------
+    def _handle_trainings(self):
+        self._current_user()
+        if not self._require_feature('trainings'):
+            return
+        items = load_json(TRAININGS_FILE, [])
+        if not isinstance(items, list):
+            items = []
+        items = [x for x in items if isinstance(x, dict)]
+        items.sort(key=lambda x: x.get('createdAt', ''), reverse=True)
+        items.sort(key=lambda x: 1 if x.get('pinned') else 0, reverse=True)
+        self._send_json(200, items)
+
+    def _handle_training_detail(self, tid):
+        if not self._require_feature('trainings'):
+            return
+        items = load_json(TRAININGS_FILE, [])
+        item = next((x for x in items if isinstance(x, dict) and x.get('id') == tid), None) \
+            if isinstance(items, list) else None
+        if not item:
+            return self._send_error_json(404, '题单不存在')
+        self._send_json(200, item)
+
+    def _handle_create_training(self, data):
+        user = self._require_user()
+        if not user:
+            return
+        if not self._require_feature('trainings'):
+            return
+        title = _str_field(data, 'title').strip()
+        description = _str_field(data, 'description').strip()
+        if not title:
+            return self._send_error_json(400, '题单标题不能为空')
+        if len(title) > 80:
+            return self._send_error_json(400, '题单标题不能超过 80 个字符')
+        if len(description) > 1000:
+            return self._send_error_json(400, '题单简介不能超过 1000 个字符')
+        try:
+            problem_ids = _clean_problem_ids(data.get('problemIds'))
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+
+        def add(items):
+            if not isinstance(items, list):
+                raise ValueError('题单数据异常')
+            item = {
+                'id': _next_id(items),
+                'title': title,
+                'description': description,
+                'problemIds': problem_ids,
+                'createdBy': user['id'],
+                'createdByName': user['username'],
+                'createdAt': now_iso(),
+            }
+            items.append(item)
+            return item
+
+        try:
+            item = update_json(TRAININGS_FILE, [], add)
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+        self._send_json(200, item)
+
+    # -------- 比赛 --------
+    def _handle_contests(self):
+        self._current_user()
+        if not self._require_feature('contests'):
+            return
+        items = load_json(CONTESTS_FILE, [])
+        if not isinstance(items, list):
+            items = []
+        items = [x for x in items if isinstance(x, dict)]
+        items.sort(key=lambda x: x.get('startTime', ''), reverse=True)
+        items.sort(key=lambda x: 1 if x.get('pinned') else 0, reverse=True)
+        self._send_json(200, items)
+
+    def _handle_contest_detail(self, cid):
+        if not self._require_feature('contests'):
+            return
+        items = load_json(CONTESTS_FILE, [])
+        item = next((x for x in items if isinstance(x, dict) and x.get('id') == cid), None) \
+            if isinstance(items, list) else None
+        if not item:
+            return self._send_error_json(404, '比赛不存在')
+        self._send_json(200, item)
+
+    def _handle_create_contest(self, data):
+        user = self._require_admin()
+        if not user:
+            return
+        if not self._require_feature('contests'):
+            return
+        title = _str_field(data, 'title').strip()
+        description = _str_field(data, 'description').strip()
+        if not title:
+            return self._send_error_json(400, '比赛标题不能为空')
+        if len(title) > 100:
+            return self._send_error_json(400, '比赛标题不能超过 100 个字符')
+        if len(description) > 2000:
+            return self._send_error_json(400, '比赛说明不能超过 2000 个字符')
+        start = _parse_iso(_str_field(data, 'startTime').strip())
+        end = _parse_iso(_str_field(data, 'endTime').strip())
+        if not start or not end:
+            return self._send_error_json(400, '请填写正确的开始和结束时间')
+        if end <= start:
+            return self._send_error_json(400, '结束时间必须晚于开始时间')
+        try:
+            problem_ids = _clean_problem_ids(data.get('problemIds'))
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+
+        def add(items):
+            if not isinstance(items, list):
+                raise ValueError('比赛数据异常')
+            item = {
+                'id': _next_id(items),
+                'title': title,
+                'description': description,
+                'startTime': start.isoformat(timespec='minutes'),
+                'endTime': end.isoformat(timespec='minutes'),
+                'problemIds': problem_ids,
+                'createdBy': user['id'],
+                'createdByName': user['username'],
+                'createdAt': now_iso(),
+            }
+            items.append(item)
+            return item
+
+        try:
+            item = update_json(CONTESTS_FILE, [], add)
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+        push_event('system', f'发布了比赛「{title}」', user=user)
+        self._send_json(200, item)
+
+    # -------- 讨论区 --------
+    def _handle_discussions(self):
+        self._current_user()
+        if not self._require_feature('discussions'):
+            return
+        items = load_json(DISCUSSIONS_FILE, [])
+        if not isinstance(items, list):
+            items = []
+        out = []
+        for d in items:
+            if not isinstance(d, dict):
+                continue
+            replies = d.get('replies', [])
+            replies = replies if isinstance(replies, list) else []
+            last_ts = d.get('createdAt', '')
+            if replies:
+                last_ts = max(last_ts, str(replies[-1].get('createdAt', '')))
+            out.append({
+                'id': d.get('id'),
+                'title': d.get('title', ''),
+                'authorId': d.get('authorId'),
+                'authorName': d.get('authorName', ''),
+                'createdAt': d.get('createdAt', ''),
+                'replyCount': len(replies),
+                'lastActivityAt': last_ts,
+                'pinned': bool(d.get('pinned')),
+            })
+        out.sort(key=lambda x: x.get('lastActivityAt', ''), reverse=True)
+        out.sort(key=lambda x: 1 if x.get('pinned') else 0, reverse=True)
+        self._send_json(200, out)
+
+    def _handle_discussion_detail(self, did):
+        if not self._require_feature('discussions'):
+            return
+        items = load_json(DISCUSSIONS_FILE, [])
+        item = next((x for x in items if isinstance(x, dict) and x.get('id') == did), None) \
+            if isinstance(items, list) else None
+        if not item:
+            return self._send_error_json(404, '讨论不存在')
+        item = dict(item)
+        if not isinstance(item.get('replies'), list):
+            item['replies'] = []
+        self._send_json(200, item)
+
+    def _handle_create_discussion(self, data):
+        user = self._require_user()
+        if not user:
+            return
+        if not self._require_feature('discussions'):
+            return
+        title = _str_field(data, 'title').strip()
+        content = _str_field(data, 'content').strip()
+        if not title:
+            return self._send_error_json(400, '标题不能为空')
+        if len(title) > 100:
+            return self._send_error_json(400, '标题不能超过 100 个字符')
+        if not content:
+            return self._send_error_json(400, '正文不能为空')
+        if len(content) > 20000:
+            return self._send_error_json(400, '正文不能超过 20000 个字符')
+
+        def add(items):
+            if not isinstance(items, list):
+                raise ValueError('讨论数据异常')
+            item = {
+                'id': _next_id(items),
+                'title': title,
+                'content': content,
+                'authorId': user['id'],
+                'authorName': user['username'],
+                'createdAt': now_iso(),
+                'replies': [],
+            }
+            items.append(item)
+            return item
+
+        try:
+            item = update_json(DISCUSSIONS_FILE, [], add)
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+        self._send_json(200, item)
+
+    def _handle_reply_discussion(self, did, data):
+        user = self._require_user()
+        if not user:
+            return
+        if not self._require_feature('discussions'):
+            return
+        content = _str_field(data, 'content').strip()
+        if not content:
+            return self._send_error_json(400, '回复内容不能为空')
+        if len(content) > 5000:
+            return self._send_error_json(400, '回复内容不能超过 5000 个字符')
+
+        def mutate(items):
+            if not isinstance(items, list):
+                raise ValueError('讨论数据异常')
+            target = next((x for x in items if isinstance(x, dict) and x.get('id') == did), None)
+            if not target:
+                raise LookupError('讨论不存在')
+            replies = target.get('replies')
+            if not isinstance(replies, list):
+                replies = []
+                target['replies'] = replies
+            reply = {
+                'id': _next_id(replies),
+                'content': content,
+                'authorId': user['id'],
+                'authorName': user['username'],
+                'createdAt': now_iso(),
+            }
+            replies.append(reply)
+            return reply
+
+        try:
+            reply = update_json(DISCUSSIONS_FILE, [], mutate)
+        except LookupError as e:
+            return self._send_error_json(404, str(e))
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+        self._send_json(200, reply)
+
+    # -------- 文章广场 --------
+    def _handle_articles(self):
+        self._current_user()
+        if not self._require_feature('articles'):
+            return
+        items = load_json(ARTICLES_FILE, [])
+        if not isinstance(items, list):
+            items = []
+        out = []
+        for a in items:
+            if not isinstance(a, dict):
+                continue
+            content = str(a.get('content', ''))
+            preview = ' '.join(content.split())[:140]
+            out.append({
+                'id': a.get('id'),
+                'title': a.get('title', ''),
+                'authorId': a.get('authorId'),
+                'authorName': a.get('authorName', ''),
+                'createdAt': a.get('createdAt', ''),
+                'preview': preview,
+                'pinned': bool(a.get('pinned')),
+            })
+        out.sort(key=lambda x: x.get('createdAt', ''), reverse=True)
+        out.sort(key=lambda x: 1 if x.get('pinned') else 0, reverse=True)
+        self._send_json(200, out)
+
+    def _handle_article_detail(self, aid):
+        if not self._require_feature('articles'):
+            return
+        items = load_json(ARTICLES_FILE, [])
+        item = next((x for x in items if isinstance(x, dict) and x.get('id') == aid), None) \
+            if isinstance(items, list) else None
+        if not item:
+            return self._send_error_json(404, '文章不存在')
+        self._send_json(200, item)
+
+    def _handle_create_article(self, data):
+        user = self._require_user()
+        if not user:
+            return
+        if not self._require_feature('articles'):
+            return
+        title = _str_field(data, 'title').strip()
+        content = _str_field(data, 'content').strip()
+        if not title:
+            return self._send_error_json(400, '文章标题不能为空')
+        if len(title) > 100:
+            return self._send_error_json(400, '文章标题不能超过 100 个字符')
+        if not content:
+            return self._send_error_json(400, '文章正文不能为空')
+        if len(content) > 30000:
+            return self._send_error_json(400, '文章正文不能超过 30000 个字符')
+
+        def add(items):
+            if not isinstance(items, list):
+                raise ValueError('文章数据异常')
+            item = {
+                'id': _next_id(items),
+                'title': title,
+                'content': content,
+                'authorId': user['id'],
+                'authorName': user['username'],
+                'createdAt': now_iso(),
+            }
+            items.append(item)
+            return item
+
+        try:
+            item = update_json(ARTICLES_FILE, [], add)
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+        self._send_json(200, item)
 
     def _handle_login(self, data):
         ip = self.client_address[0] if self.client_address else 'unknown'
@@ -2998,31 +3888,45 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, {'message': '操作成功', 'isBanned': result['isBanned']})
 
     def _handle_add_problem(self, data):
-        user = self._current_user()
-        if not user or not user.get('isAdmin') or user.get('isBanned'):
-            return self._send_error_json(403, '权限不足')
+        user = self._require_admin()
+        if not user:
+            return
 
         title = _str_field(data, 'title').strip()
         if not title:
             return self._send_error_json(400, '题目标题不能为空')
+        if len(title) > 120:
+            return self._send_error_json(400, '题目标题不能超过 120 个字符')
 
         tags = data.get('tags') or []
         if not isinstance(tags, list):
             tags = []
         tags = [t.strip() for t in tags if isinstance(t, str) and t.strip()][:100]
 
-        testcases = data.get('testCases') or []
-        if not isinstance(testcases, list):
-            testcases = []
-
-        if not testcases:
+        try:
+            samples = _clean_samples(data.get('samples'))
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+        if not samples:
             ex_in = _str_field(data, 'exampleInput')
             ex_out = _str_field(data, 'exampleOutput')
             if ex_in or ex_out:
-                testcases = [{'input': ex_in, 'output': ex_out}]
+                samples = [{'input': ex_in, 'output': ex_out}]
 
-        if not testcases:
-            return self._send_error_json(400, '至少需要一个测试点')
+        testcases = data.get('testCases') or []
+        if not isinstance(testcases, list):
+            testcases = []
+        if not testcases and samples:
+            testcases = [{'input': samples[0]['input'], 'output': samples[0]['output']}]
+        try:
+            testcases = _clean_testcases(testcases)
+        except ValueError as e:
+            return self._send_error_json(400, str(e))
+
+        first = samples[0] if samples else {'input': '', 'output': ''}
+        description = _str_field(data, 'description')
+        if not description.strip():
+            return self._send_error_json(400, '题目描述不能为空')
 
         with DATA_LOCK:
             existing = set()
@@ -3042,29 +3946,156 @@ class Handler(BaseHTTPRequestHandler):
                     'title': title,
                     'difficulty': _str_field(data, 'difficulty', '入门').strip() or '入门',
                     'category': _str_field(data, 'category', '未分类').strip() or '未分类',
-                    'description': _str_field(data, 'description'),
-                    'exampleInput': _str_field(data, 'exampleInput'),
-                    'exampleOutput': _str_field(data, 'exampleOutput'),
+                    'background': _str_field(data, 'background'),
+                    'description': description,
+                    'inputFormat': _str_field(data, 'inputFormat'),
+                    'outputFormat': _str_field(data, 'outputFormat'),
+                    'hint': _str_field(data, 'hint'),
+                    'samples': samples,
+                    'exampleInput': first['input'],
+                    'exampleOutput': first['output'],
                     'tags': tags,
                     'timeLimit': clamp_time_limit(data.get('timeLimit', 2000)),
                 }
                 save_json(os.path.join(pdir, 'meta.json'), meta)
 
                 for i, tc in enumerate(testcases, 1):
-                    if not isinstance(tc, dict):
-                        continue
                     with open(os.path.join(pdir, 'testcases', f'{i}.in'), 'w',
                               encoding='utf-8') as f:
-                        f.write(_str_field(tc, 'input'))
+                        f.write(tc['input'])
                     with open(os.path.join(pdir, 'testcases', f'{i}.out'), 'w',
                               encoding='utf-8') as f:
-                        f.write(_str_field(tc, 'output'))
+                        f.write(tc['output'])
             except Exception as e:
                 shutil.rmtree(pdir, ignore_errors=True)
                 return self._send_error_json(500, f'创建失败: {e}')
 
         push_event('system', f'添加了题目 #{new_id} {title}', user=user)
         self._send_json(200, {'id': new_id, 'message': '题目创建成功'})
+
+    def _handle_admin_problem_detail(self, pid):
+        user = self._require_admin()
+        if not user:
+            return
+        pdir = find_problem_dir(pid)
+        if not pdir:
+            return self._send_error_json(404, '题目不存在')
+        meta = load_json(os.path.join(pdir, 'meta.json'), {})
+        if not isinstance(meta, dict):
+            meta = {}
+        tags = meta.get('tags')
+        if not isinstance(tags, list):
+            tags = []
+        self._send_json(200, {
+            'id': pid,
+            'title': meta.get('title', '') if isinstance(meta.get('title', ''), str) else '',
+            'difficulty': meta.get('difficulty', '入门') if isinstance(meta.get('difficulty', ''), str) else '入门',
+            'category': meta.get('category', '未分类') if isinstance(meta.get('category', ''), str) else '未分类',
+            'background': meta.get('background', '') if isinstance(meta.get('background', ''), str) else '',
+            'description': meta.get('description', '') if isinstance(meta.get('description', ''), str) else '',
+            'inputFormat': meta.get('inputFormat', '') if isinstance(meta.get('inputFormat', ''), str) else '',
+            'outputFormat': meta.get('outputFormat', '') if isinstance(meta.get('outputFormat', ''), str) else '',
+            'hint': meta.get('hint', '') if isinstance(meta.get('hint', ''), str) else '',
+            'samples': _normalize_samples(meta),
+            'tags': [t for t in tags if isinstance(t, str)],
+            'timeLimit': clamp_time_limit(meta.get('timeLimit', 2000)),
+            'testCases': _read_testcases(pdir),
+        })
+
+    def _handle_update_problem(self, data):
+        user = self._require_admin()
+        if not user:
+            return
+        pid = data.get('problemId')
+        pdir = find_problem_dir(pid)
+        if not pdir:
+            return self._send_error_json(404, '题目不存在')
+        meta_path = os.path.join(pdir, 'meta.json')
+        old_meta = load_json(meta_path, {})
+        if not isinstance(old_meta, dict):
+            old_meta = {}
+        meta = copy.deepcopy(old_meta)
+
+        if 'title' in data:
+            title = _str_field(data, 'title').strip()
+            if not title:
+                return self._send_error_json(400, '题目标题不能为空')
+            if len(title) > 120:
+                return self._send_error_json(400, '题目标题不能超过 120 个字符')
+            meta['title'] = title
+        if 'description' in data:
+            desc = _str_field(data, 'description')
+            if not desc.strip():
+                return self._send_error_json(400, '题目描述不能为空')
+            meta['description'] = desc
+        for key in ('background', 'inputFormat', 'outputFormat', 'hint'):
+            if key in data:
+                meta[key] = _str_field(data, key)
+        for key in ('difficulty', 'category'):
+            if key in data:
+                val = _str_field(data, key).strip()
+                if val:
+                    meta[key] = val
+        if 'tags' in data:
+            tags = data.get('tags') or []
+            if not isinstance(tags, list):
+                tags = []
+            meta['tags'] = [t.strip() for t in tags if isinstance(t, str) and t.strip()][:100]
+        if 'timeLimit' in data:
+            meta['timeLimit'] = clamp_time_limit(data.get('timeLimit', 2000))
+        if 'samples' in data:
+            try:
+                samples = _clean_samples(data.get('samples'))
+            except ValueError as e:
+                return self._send_error_json(400, str(e))
+            meta['samples'] = samples
+        else:
+            samples = _normalize_samples(meta)
+            meta['samples'] = samples
+        first = samples[0] if samples else {'input': '', 'output': ''}
+        meta['exampleInput'] = first['input']
+        meta['exampleOutput'] = first['output']
+
+        testcases = None
+        if 'testCases' in data:
+            try:
+                testcases = _clean_testcases(data.get('testCases'))
+            except ValueError as e:
+                return self._send_error_json(400, str(e))
+
+        if testcases is not None:
+            tc_dir = os.path.join(pdir, 'testcases')
+            tmp_dir = os.path.join(pdir, 'testcases.new-' + secrets.token_hex(4))
+            old_dir = None
+            try:
+                os.makedirs(tmp_dir, exist_ok=True)
+                for i, tc in enumerate(testcases, 1):
+                    with open(os.path.join(tmp_dir, f'{i}.in'), 'w', encoding='utf-8') as f:
+                        f.write(tc['input'])
+                    with open(os.path.join(tmp_dir, f'{i}.out'), 'w', encoding='utf-8') as f:
+                        f.write(tc['output'])
+                if os.path.isdir(tc_dir):
+                    old_dir = tc_dir + '.old-' + secrets.token_hex(4)
+                    os.replace(tc_dir, old_dir)
+                os.replace(tmp_dir, tc_dir)
+            except Exception as e:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                if old_dir and os.path.isdir(old_dir) and not os.path.isdir(tc_dir):
+                    try:
+                        os.replace(old_dir, tc_dir)
+                    except OSError:
+                        pass
+                return self._send_error_json(500, f'保存测试数据失败: {e}')
+            if old_dir:
+                shutil.rmtree(old_dir, ignore_errors=True)
+
+        try:
+            save_json(meta_path, meta)
+        except Exception as e:
+            return self._send_error_json(500, f'保存失败: {e}')
+
+        push_event('system', f'编辑了题目 #{pid} {meta.get("title", "")}', user=user)
+        self._send_json(200, {'id': pid, 'message': '题目保存成功'})
 
     def _handle_delete_problem(self, data):
         user = self._current_user()

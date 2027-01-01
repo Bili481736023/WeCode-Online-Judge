@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>WeCode OJ · 管理后台</title>
-<link rel="icon" type="image/svg+xml" href="\assets\icons\icon-logo.svg" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%236366f1'/%3E%3Cstop offset='1' stop-color='%237c3aed'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpath d='M24 20L12 32l12 12M40 20l12 12-12 12M35 14l-6 36' fill='none' stroke='%23fff' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
 
 <link rel="stylesheet" href="css/admin.css" />
 </head>
@@ -16,7 +16,7 @@
     <div class="login-brand">
         <div class="login-brand-top">
             <span class="brand-mark">
-                <svg viewBox="\assets\icons\icon-logo.svg"/></svg>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6l-5 6 5 6"/><path d="M16 6l5 6-5 6"/><path d="M13.5 4l-3 16"/></svg>
             </span>
             <span class="bt-name">WeCode OJ</span>
             <span class="bt-pill">ADMIN CONSOLE</span>
@@ -147,6 +147,17 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.83z"/><circle cx="7" cy="7" r="1"/></svg>
                 标签管理
                 <span class="nav-badge gray" id="navTagsBadge">0</span>
+            </button>
+            <button class="nav-item" data-panel="content">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h5"/><circle cx="17.5" cy="16.5" r="1.5"/></svg>
+                内容管理
+                <span class="nav-badge gray" id="navContentBadge">0</span>
+            </button>
+
+            <div class="nav-section">系统</div>
+            <button class="nav-item" data-panel="settings">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                系统设置
             </button>
         </nav>
 
@@ -542,13 +553,19 @@
 
             <!-- ==================== 题目管理 ==================== -->
             <section class="panel" id="panel-problems">
-                <div class="page-head">
-                    <div>
-                        <h2>题目管理</h2>
-                        <p>添加新题目或删除已有题目，题目以 problems/Qxxxx 目录形式保存。</p>
+                <div id="problemListView">
+                    <div class="page-head">
+                        <div>
+                            <h2>题目管理</h2>
+                            <p>新建或编辑题目，题目以 problems/Qxxxx 目录形式保存，保存后题库立即生效。</p>
+                        </div>
+                        <div class="head-actions">
+                            <button class="btn btn-primary" id="newProblemBtn" type="button">
+                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+                                新建题目
+                            </button>
+                        </div>
                     </div>
-                </div>
-                <div class="split">
                     <div class="card">
                         <div class="card-head">
                             <div>
@@ -558,62 +575,79 @@
                         </div>
                         <div class="list-scroll" id="problemsList"></div>
                     </div>
+                </div>
+                <div id="problemEditorView" class="hidden"></div>
+            </section>
 
-                    <div class="card form-card sticky-col">
-                        <h3>添加题目</h3>
-                        <p class="form-desc">提交后创建题目目录与至少一个测试点文件。</p>
-                        <form id="addProblemForm" novalidate>
-                            <div class="field">
-                                <label for="pTitle">标题 <span class="opt">*</span></label>
-                                <input type="text" id="pTitle" placeholder="例如：两数之和" />
+            <!-- ==================== 内容管理 ==================== -->
+            <section class="panel" id="panel-content">
+                <div class="page-head">
+                    <div>
+                        <h2>内容管理</h2>
+                        <p>统一管理训练题单、比赛、讨论与文章，可编辑、置顶或删除。</p>
+                    </div>
+                    <div class="head-actions">
+                        <button class="btn btn-primary btn-sm" id="newContestAdminBtn" type="button" style="display:none">新建比赛</button>
+                        <button class="btn btn-soft btn-sm" id="refreshContentBtn" type="button">刷新</button>
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="content-tabs" id="contentTabs">
+                        <button class="content-tab active" data-content-tab="trainings" type="button">训练题单<span class="tab-count" id="tabCount-trainings">0</span></button>
+                        <button class="content-tab" data-content-tab="contests" type="button">比赛<span class="tab-count" id="tabCount-contests">0</span></button>
+                        <button class="content-tab" data-content-tab="discussions" type="button">讨论<span class="tab-count" id="tabCount-discussions">0</span></button>
+                        <button class="content-tab" data-content-tab="articles" type="button">文章<span class="tab-count" id="tabCount-articles">0</span></button>
+                    </div>
+                    <div class="table-scroll">
+                        <table class="table content-table">
+                            <thead>
+                                <tr>
+                                    <th style="width:44%">标题</th><th>作者</th><th>时间</th><th>状态</th><th style="width:230px">操作</th>
+                                </tr>
+                            </thead>
+                            <tbody id="contentBody"></tbody>
+                        </table>
+                    </div>
+                    <div id="contentEmpty" class="empty hidden"><b>暂无内容</b>该分类下还没有数据</div>
+                </div>
+            </section>
+
+            <!-- ==================== 系统设置 ==================== -->
+            <section class="panel" id="panel-settings">
+                <div class="page-head">
+                    <div>
+                        <h2>系统设置</h2>
+                        <p>控制学生端各功能模块的开启与关闭，并维护首页公告。</p>
+                    </div>
+                </div>
+                <div class="settings-grid">
+                    <div class="card">
+                        <div class="card-head">
+                            <div>
+                                <div class="card-title">功能开关</div>
+                                <div class="card-sub">关闭后学生端隐藏入口，相关接口同步拒绝请求</div>
                             </div>
-                            <div class="field-row">
-                                <div class="field">
-                                    <label for="pCategory">分类 <span class="opt">*</span></label>
-                                    <input type="text" id="pCategory" placeholder="例如：数组" />
-                                </div>
-                                <div class="field">
-                                    <label for="pDifficulty">难度 <span class="opt">*</span></label>
-                                    <select id="pDifficulty">
-                                        <option value="入门">入门</option>
-                                        <option value="普及-">普及-</option>
-                                        <option value="普及" selected>普及</option>
-                                        <option value="普及+/提高-">普及+/提高-</option>
-                                        <option value="提高">提高</option>
-                                        <option value="提高+/省选-">提高+/省选-</option>
-                                        <option value="省选/NOI-">省选/NOI-</option>
-                                        <option value="NOI/NOI+/CTS">NOI/NOI+/CTS</option>
-                                    </select>
-                                </div>
+                        </div>
+                        <div class="switch-list" id="featureSwitches"></div>
+                        <p class="form-hint">管理端的题目、用户等基础管理不受影响；已关闭模块的内容仍可在「内容管理」中编辑或删除。</p>
+                    </div>
+                    <div class="card">
+                        <div class="card-head">
+                            <div>
+                                <div class="card-title">首页公告</div>
+                                <div class="card-sub">展示在学生端主页「本站公告」区域</div>
                             </div>
-                            <div class="field">
-                                <label for="pDesc">描述 <span class="opt">*</span></label>
-                                <textarea id="pDesc" rows="3" placeholder="详细描述题目背景、输入输出格式与约束…"></textarea>
-                            </div>
-                            <div class="field-row">
-                                <div class="field">
-                                    <label for="pInput">示例输入</label>
-                                    <input type="text" id="pInput" placeholder="例如：2 7 11 15 / 9" />
-                                </div>
-                                <div class="field">
-                                    <label for="pOutput">示例输出</label>
-                                    <input type="text" id="pOutput" placeholder="例如：0 1" />
-                                </div>
-                            </div>
-                            <div class="field">
-                                <label for="pTags">标签 <span class="opt">（英文逗号分隔）</span></label>
-                                <input type="text" id="pTags" placeholder="例如：数组,哈希表" />
-                            </div>
-                            <div class="field">
-                                <label for="pTimeLimit">时间限制（毫秒）</label>
-                                <input type="number" id="pTimeLimit" value="2000" min="500" step="500" />
-                            </div>
-                            <button type="submit" class="btn btn-primary" style="width:100%">
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
-                                添加题目
-                            </button>
-                        </form>
-                        <p class="form-hint">示例输入 / 输出会作为首个测试点写入题目目录；添加后题库列表立即生效。</p>
+                        </div>
+                        <div class="announcement-rows" id="announcementRows"></div>
+                        <button class="btn btn-soft btn-sm" id="addAnnouncementBtn" type="button">+ 添加条目</button>
+                        <div class="field" style="margin-top:14px">
+                            <label for="announcementNote">公告底部提示 <span class="opt">（可选）</span></label>
+                            <input type="text" id="announcementNote" maxlength="200" placeholder="例如：提交后通常 1–2 秒内给出评测结果" />
+                        </div>
+                        <div class="settings-actions">
+                            <button class="btn btn-outline" id="resetSettingsBtn" type="button">还原</button>
+                            <button class="btn btn-primary" id="saveSettingsBtn" type="button">保存设置</button>
+                        </div>
                     </div>
                 </div>
             </section>
@@ -655,6 +689,7 @@
 <div class="toast-root" id="toastRoot"></div>
 <div id="modalRoot"></div>
 
+<script src="js/markdown.js"></script>
 <script src="js/admin-main.js"></script>
 </body>
 </html>

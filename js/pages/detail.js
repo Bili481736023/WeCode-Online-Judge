@@ -32,6 +32,12 @@ export async function renderDetail(id) {
     const defaultLang = lastSub ? lastSub.language : 'cpp';
     const defaultCode = lastSub ? lastSub.code : DEFAULT_CODE[defaultLang];
     const tags = Array.isArray(problem.tags) ? problem.tags.filter(Boolean) : [];
+    const samples = (Array.isArray(problem.samples) && problem.samples.length
+        ? problem.samples
+        : (problem.exampleInput || problem.exampleOutput
+            ? [{ input: problem.exampleInput || '', output: problem.exampleOutput || '' }]
+            : []));
+    const renderMd = (text) => (window.WOJMarkdown ? window.WOJMarkdown.render(text) : escapeHtml(text || ''));
     const timeLimitSec = (Number(problem.timeLimit) > 0 ? Number(problem.timeLimit) / 1000 : 2);
     const pid = 'P' + String(problem.id).padStart(4, '0');
 
@@ -53,26 +59,39 @@ export async function renderDetail(id) {
         </div>
 
         <section class="statement-card">
-            <h2>题目描述</h2>
-            <p>${escapeHtml(problem.description || '暂无题目描述')}</p>
+            ${problem.background ? `<h2>题目背景</h2><div class="md-body">${renderMd(problem.background)}</div>` : ''}
 
-            <h2>输入输出样例</h2>
-            <div class="sample-grid">
-                <div class="sample-block">
-                    <div class="sample-head">
-                        <span>输入 #1</span>
-                        <button class="sample-copy" type="button" data-target="sampleInput">复制</button>
+            <h2>题目描述</h2>
+            <div class="md-body">${problem.description ? renderMd(problem.description) : '<p>暂无题目描述</p>'}</div>
+
+            ${problem.inputFormat ? `<h2>输入格式</h2><div class="md-body">${renderMd(problem.inputFormat)}</div>` : ''}
+
+            ${problem.outputFormat ? `<h2>输出格式</h2><div class="md-body">${renderMd(problem.outputFormat)}</div>` : ''}
+
+            ${samples.length ? `
+            <h2>样例</h2>
+            ${samples.map((s, i) => `
+                <div class="sample-group">
+                    <div class="sample-grid">
+                        <div class="sample-block">
+                            <div class="sample-head">
+                                <span>输入 #${i + 1}</span>
+                                <button class="sample-copy" type="button" data-target="sampleInput-${i}">复制</button>
+                            </div>
+                            <pre class="sample-box" id="sampleInput-${i}">${escapeHtml(s.input || '无')}</pre>
+                        </div>
+                        <div class="sample-block">
+                            <div class="sample-head">
+                                <span>输出 #${i + 1}</span>
+                                <button class="sample-copy" type="button" data-target="sampleOutput-${i}">复制</button>
+                            </div>
+                            <pre class="sample-box" id="sampleOutput-${i}">${escapeHtml(s.output || '无')}</pre>
+                        </div>
                     </div>
-                    <pre class="sample-box" id="sampleInput">${escapeHtml(problem.exampleInput || '无')}</pre>
                 </div>
-                <div class="sample-block">
-                    <div class="sample-head">
-                        <span>输出 #1</span>
-                        <button class="sample-copy" type="button" data-target="sampleOutput">复制</button>
-                    </div>
-                    <pre class="sample-box" id="sampleOutput">${escapeHtml(problem.exampleOutput || '无')}</pre>
-                </div>
-            </div>
+            `).join('')}` : ''}
+
+            ${problem.hint ? `<h2>提示说明</h2><div class="md-body">${renderMd(problem.hint)}</div>` : ''}
         </section>
 
         <section class="submit-card">

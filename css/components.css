@@ -83,6 +83,7 @@ input[type="text"],
 input[type="password"],
 input[type="email"],
 input[type="search"],
+input[type="datetime-local"],
 select {
     height: 32px;
     padding: 0 10px;
@@ -98,9 +99,24 @@ input[type="text"]:focus,
 input[type="password"]:focus,
 input[type="email"]:focus,
 input[type="search"]:focus,
-select:focus {
+input[type="datetime-local"]:focus,
+select:focus,
+textarea:focus {
     border-color: var(--primary);
     box-shadow: 0 0 0 2px rgba(52, 152, 219, .14);
+}
+
+textarea {
+    padding: 8px 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    background: var(--surface);
+    outline: none;
+    color: var(--text);
+    font-family: inherit;
+    line-height: 1.6;
+    resize: vertical;
+    transition: border-color .15s, box-shadow .15s;
 }
 
 .form-group {

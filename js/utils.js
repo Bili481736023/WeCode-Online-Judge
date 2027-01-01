@@ -15,6 +15,22 @@ export function formatTime(iso) {
     return d.toLocaleString('zh-CN', { hour12: false });
 }
 
+export function formatShort(iso) {
+    if (!iso) return '--';
+    const d = new Date(iso);
+    if (isNaN(d)) return '--';
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+export function formatDate(iso) {
+    if (!iso) return '--';
+    const d = new Date(iso);
+    if (isNaN(d)) return '--';
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
 export const DIFFICULTY_COLOR = {
     '入门': 'diff-red',
     '普及-': 'diff-orange',

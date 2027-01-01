@@ -10,7 +10,7 @@
     <div id="app">
         <header class="navbar">
             <div class="navbar-inner">
-                <a class="logo" href="#/problems" aria-label="WeCode OJ 首页">
+                <a class="logo" href="#/home" aria-label="WeCode OJ 首页">
                     <span class="logo-icon" id="logoIcon"></span>
                     <span class="logo-text">WeCode <em>OJ</em></span>
                 </a>
@@ -18,114 +18,196 @@
             </div>
         </header>
 
-        <main id="pageContainer">
-            <section class="page auth-page" id="page-login" data-page="login">
-                <div class="auth-card">
-                    <h1>登录</h1>
-                    <p class="auth-sub">登录 WeCode Online Judge</p>
-                    <div id="loginMsg" class="auth-msg"></div>
-                    <form id="loginForm">
-                        <div class="form-group">
-                            <label for="loginUsername">用户名</label>
-                            <input type="text" id="loginUsername" placeholder="请输入用户名" autocomplete="username" required />
+        <aside class="sidebar" id="sidebar"></aside>
+
+        <div class="shell">
+            <main id="pageContainer">
+                <section class="page auth-page" id="page-login" data-page="login">
+                    <div class="auth-card">
+                        <h1>登录</h1>
+                        <p class="auth-sub">登录 WeCode Online Judge</p>
+                        <div id="loginMsg" class="auth-msg"></div>
+                        <form id="loginForm">
+                            <div class="form-group">
+                                <label for="loginUsername">用户名</label>
+                                <input type="text" id="loginUsername" placeholder="请输入用户名" autocomplete="username" required />
+                            </div>
+                            <div class="form-group">
+                                <label for="loginPassword">密码</label>
+                                <input type="password" id="loginPassword" placeholder="请输入密码" autocomplete="current-password" required />
+                            </div>
+                            <button type="submit" class="btn btn-primary btn-block">登录</button>
+                        </form>
+                        <div class="auth-switch">
+                            还没有账号？<a id="gotoRegister" href="#/register">立即注册</a>
                         </div>
-                        <div class="form-group">
-                            <label for="loginPassword">密码</label>
-                            <input type="password" id="loginPassword" placeholder="请输入密码" autocomplete="current-password" required />
-                        </div>
-                        <button type="submit" class="btn btn-primary btn-block">登录</button>
-                    </form>
-                    <div class="auth-switch">
-                        还没有账号？<a id="gotoRegister" href="#/register">立即注册</a>
                     </div>
-                </div>
-            </section>
+                </section>
 
-            <section class="page auth-page" id="page-register" data-page="register">
-                <div class="auth-card">
-                    <h1>注册</h1>
-                    <p class="auth-sub">创建一个 WeCode 账号</p>
-                    <div id="registerMsg" class="auth-msg"></div>
-                    <form id="registerForm">
-                        <div class="form-group">
-                            <label for="regUsername">用户名</label>
-                            <input type="text" id="regUsername" placeholder="至少 2 个字符" autocomplete="username" required />
+                <section class="page auth-page" id="page-register" data-page="register">
+                    <div class="auth-card">
+                        <h1>注册</h1>
+                        <p class="auth-sub">创建一个 WeCode 账号</p>
+                        <div id="registerMsg" class="auth-msg"></div>
+                        <form id="registerForm">
+                            <div class="form-group">
+                                <label for="regUsername">用户名</label>
+                                <input type="text" id="regUsername" placeholder="至少 2 个字符" autocomplete="username" required />
+                            </div>
+                            <div class="form-group">
+                                <label for="regPassword">密码</label>
+                                <input type="password" id="regPassword" placeholder="至少 4 个字符" autocomplete="new-password" required />
+                            </div>
+                            <div class="form-group">
+                                <label for="regEmail">邮箱（可选）</label>
+                                <input type="email" id="regEmail" placeholder="example@email.com" autocomplete="email" />
+                            </div>
+                            <button type="submit" class="btn btn-primary btn-block">注册</button>
+                        </form>
+                        <div class="auth-switch">
+                            已有账号？<a id="gotoLogin" href="#/login">返回登录</a>
                         </div>
-                        <div class="form-group">
-                            <label for="regPassword">密码</label>
-                            <input type="password" id="regPassword" placeholder="至少 4 个字符" autocomplete="new-password" required />
+                    </div>
+                </section>
+
+                <section class="page" id="page-home" data-page="home">
+                    <div id="homeContainer"></div>
+                </section>
+
+                <section class="page" id="page-problems" data-page="problems">
+                    <div class="page-head">
+                        <div>
+                            <h1>题目列表</h1>
+                            <span class="page-sub">从基础到提高，挑一道题开始练习</span>
                         </div>
-                        <div class="form-group">
-                            <label for="regEmail">邮箱（可选）</label>
-                            <input type="email" id="regEmail" placeholder="example@email.com" autocomplete="email" />
+                        <span class="page-count" id="problemCount">共 0 题</span>
+                    </div>
+                    <div class="list-panel">
+                        <div class="toolbar">
+                            <input type="search" id="searchInput" class="search-input" placeholder="搜索题目名称或分类…" />
+                            <select id="filterDifficulty" aria-label="按难度筛选">
+                                <option value="">全部难度</option>
+                            </select>
+                            <select id="filterCategory" aria-label="按分类筛选">
+                                <option value="">全部分类</option>
+                            </select>
                         </div>
-                        <button type="submit" class="btn btn-primary btn-block">注册</button>
-                    </form>
-                    <div class="auth-switch">
-                        已有账号？<a id="gotoLogin" href="#/login">返回登录</a>
+                        <div class="table-card" id="problemGrid"></div>
                     </div>
-                </div>
-            </section>
+                </section>
 
-            <section class="page" id="page-problems" data-page="problems">
-                <div class="page-head">
-                    <h1>题目列表</h1>
-                    <span class="page-count" id="problemCount">共 0 题</span>
-                </div>
-                <div class="list-panel">
-                    <div class="toolbar">
-                        <input type="search" id="searchInput" class="search-input" placeholder="搜索题目名称或分类…" />
-                        <select id="filterDifficulty" aria-label="按难度筛选">
-                            <option value="">全部难度</option>
-                        </select>
-                        <select id="filterCategory" aria-label="按分类筛选">
-                            <option value="">全部分类</option>
-                        </select>
+                <section class="page detail-page" id="page-detail" data-page="detail">
+                    <div id="detailContainer"></div>
+                </section>
+
+                <section class="page" id="page-trainings" data-page="trainings">
+                    <div class="page-head">
+                        <div>
+                            <h1>训练题单</h1>
+                            <span class="page-sub">把同一专题的题目串起来，按自己的节奏推进</span>
+                        </div>
+                        <button class="btn btn-primary btn-sm" id="newTrainingBtn" type="button">新建题单</button>
                     </div>
-                    <div class="table-card" id="problemGrid"></div>
-                </div>
-            </section>
+                    <div id="trainingFormWrap"></div>
+                    <div id="trainingList"></div>
+                </section>
 
-            <section class="page detail-page" id="page-detail" data-page="detail">
-                <div id="detailContainer"></div>
-            </section>
+                <section class="page detail-page" id="page-training-detail" data-page="training-detail">
+                    <div id="trainingDetailContainer"></div>
+                </section>
 
-            <section class="page" id="page-submissions" data-page="submissions">
-                <div class="page-head">
-                    <h1>提交记录</h1>
-                    <button class="btn btn-outline btn-sm" id="refreshSubmissions">刷新</button>
-                </div>
-                <div class="table-card" id="submissionTableWrap"></div>
-            </section>
-
-            <section class="page" id="page-profile" data-page="profile">
-                <div class="page-head">
-                    <h1>我的进度</h1>
-                    <span class="page-count" id="profileUsername"></span>
-                </div>
-                <div class="stats-grid" id="statsGrid"></div>
-                <div class="card progress-card">
-                    <div class="progress-head">
-                        <span>题库完成度</span>
-                        <span id="profileProgressText">0%</span>
+                <section class="page" id="page-contests" data-page="contests">
+                    <div class="page-head">
+                        <div>
+                            <h1>比赛</h1>
+                            <span class="page-sub">查看即将开始和正在进行的比赛</span>
+                        </div>
+                        <button class="btn btn-primary btn-sm" id="newContestBtn" type="button" style="display:none">新建比赛</button>
                     </div>
-                    <div class="progress-track"><div class="progress-fill" id="profileProgressBar"></div></div>
-                </div>
-                <div class="card">
-                    <div class="card-title">最近提交</div>
-                    <div id="recentSubmissions"></div>
-                </div>
-            </section>
-        </main>
+                    <div id="contestFormWrap"></div>
+                    <div id="contestList"></div>
+                </section>
 
-        <footer class="site-footer">
-            <span>WeCode Online Judge · 轻量在线评测</span>
-        </footer>
+                <section class="page detail-page" id="page-contest-detail" data-page="contest-detail">
+                    <div id="contestDetailContainer"></div>
+                </section>
+
+                <section class="page" id="page-submissions" data-page="submissions">
+                    <div class="page-head">
+                        <div>
+                            <h1>评测记录</h1>
+                            <span class="page-sub">查看最近的提交与判题结果</span>
+                        </div>
+                        <button class="btn btn-outline btn-sm" id="refreshSubmissions" type="button">刷新</button>
+                    </div>
+                    <div class="table-card" id="submissionTableWrap"></div>
+                </section>
+
+                <section class="page" id="page-discussions" data-page="discussions">
+                    <div class="page-head">
+                        <div>
+                            <h1>讨论区</h1>
+                            <span class="page-sub">分享思路、提问求解，和同学们一起讨论</span>
+                        </div>
+                        <button class="btn btn-primary btn-sm" id="newDiscussionBtn" type="button">发起讨论</button>
+                    </div>
+                    <div id="discussionFormWrap"></div>
+                    <div id="discussionList"></div>
+                </section>
+
+                <section class="page detail-page" id="page-discussion-detail" data-page="discussion-detail">
+                    <div id="discussionDetailContainer"></div>
+                </section>
+
+                <section class="page" id="page-articles" data-page="articles">
+                    <div class="page-head">
+                        <div>
+                            <h1>文章广场</h1>
+                            <span class="page-sub">记录学习笔记与题解心得</span>
+                        </div>
+                        <button class="btn btn-primary btn-sm" id="newArticleBtn" type="button">写文章</button>
+                    </div>
+                    <div id="articleFormWrap"></div>
+                    <div id="articleList"></div>
+                </section>
+
+                <section class="page detail-page" id="page-article-detail" data-page="article-detail">
+                    <div id="articleDetailContainer"></div>
+                </section>
+
+                <section class="page" id="page-profile" data-page="profile">
+                    <div class="page-head">
+                        <div>
+                            <h1>我的进度</h1>
+                            <span class="page-sub">每一道通过的题目，都是留在代码里的小小里程碑</span>
+                        </div>
+                        <span class="page-count" id="profileUsername"></span>
+                    </div>
+                    <div class="stats-grid" id="statsGrid"></div>
+                    <div class="card progress-card">
+                        <div class="progress-head">
+                            <span>题库完成度</span>
+                            <span id="profileProgressText">0%</span>
+                        </div>
+                        <div class="progress-track"><div class="progress-fill" id="profileProgressBar"></div></div>
+                    </div>
+                    <div class="card">
+                        <div class="card-title">最近提交</div>
+                        <div id="recentSubmissions"></div>
+                    </div>
+                </section>
+            </main>
+
+            <footer class="site-footer">
+                <span>WeCode Online Judge · 轻量在线评测</span>
+            </footer>
+        </div>
 
         <div id="toastContainer" class="toast-container"></div>
         <div id="modalRoot"></div>
     </div>
 
+    <script src="js/markdown.js"></script>
     <script type="module" src="js/main.js"></script>
 </body>
 </html>

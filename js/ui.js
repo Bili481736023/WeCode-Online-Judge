@@ -38,40 +38,120 @@ export function confirmDialog(message) {
     });
 }
 
+const NAV_ITEMS = [
+    {
+        key: 'home',
+        label: '主页',
+        href: '#/home',
+        icon: '<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/>',
+    },
+    {
+        key: 'problems',
+        label: '题库',
+        href: '#/problems',
+        icon: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 9h8M8 13h8M8 17h5"/>',
+    },
+    {
+        key: 'trainings',
+        label: '训练题单',
+        href: '#/trainings',
+        icon: '<path d="M4 6h16M4 12h16M4 18h9"/><path d="m15 17 2 2 4-4"/>',
+    },
+    {
+        key: 'contests',
+        label: '比赛',
+        href: '#/contests',
+        icon: '<path d="M8 21h8M12 17v4"/><path d="M7 4h10v4a5 5 0 0 1-10 0V4z"/><path d="M7 6H4v1a3 3 0 0 0 3 3M17 6h3v1a3 3 0 0 1-3 3"/>',
+    },
+    {
+        key: 'submissions',
+        label: '评测记录',
+        href: '#/submissions',
+        icon: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/><path d="m9 14 2 2 4-4"/>',
+    },
+    {
+        key: 'discussions',
+        label: '讨论区',
+        href: '#/discussions',
+        icon: '<path d="M4 5h16v11H9l-5 4V5z"/><path d="M8 9h8M8 12h5"/>',
+    },
+    {
+        key: 'articles',
+        label: '文章广场',
+        href: '#/articles',
+        icon: '<path d="M5 4h14v16H5z"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+    },
+];
+
 function currentRoute() {
     const raw = location.hash.replace(/^#\/?/, '');
-    const name = raw.split('/')[0] || 'problems';
-    if (name === 'problem') return 'problems';
-    return name;
+    const name = raw.split('/')[0] || 'home';
+    const map = {
+        problem: 'problems',
+        training: 'trainings',
+        contest: 'contests',
+        discussion: 'discussions',
+        article: 'articles',
+    };
+    return map[name] || name;
 }
+
+export function renderSidebar() {
+    const el = document.getElementById('sidebar');
+    if (!el) return;
+    if (!store.isLoggedIn()) {
+        el.innerHTML = '';
+        return;
+    }
+    const active = currentRoute();
+    const items = NAV_ITEMS.filter((item) => {
+        if (['trainings', 'contests', 'discussions', 'articles'].includes(item.key)) {
+            return store.featureOn(item.key);
+        }
+        return true;
+    });
+    el.innerHTML = `
+        <nav class="sidebar-nav" aria-label="功能导航">
+            ${items.map((item) => `
+                <a class="sidebar-item ${active === item.key ? 'active' : ''}" href="${item.href}" title="${item.label}">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${item.icon}</svg>
+                    <span>${item.label}</span>
+                </a>
+            `).join('')}
+        </nav>
+    `;
+}
+
+document.addEventListener('click', (e) => {
+    const menu = document.getElementById('userMenu');
+    if (menu && !menu.contains(e.target)) menu.classList.remove('open');
+});
 
 export function renderNav() {
     const nav = document.getElementById('navActions');
     if (!nav) return;
-    const route = currentRoute();
 
     if (store.isLoggedIn()) {
         const u = store.currentUser;
-        const link = (name, href, label) => `
-            <a href="${href}" class="nav-link ${route === name ? 'active' : ''}">${label}</a>
-        `;
-        let links = link('problems', '#/problems', '题库');
-        links += link('submissions', '#/submissions', '提交记录');
-        links += link('profile', '#/profile', '我的进度');
-        if (u.isAdmin) {
-            links += '<a href="back_platform.html" class="nav-link">管理后台</a>';
-        }
         nav.innerHTML = `
-            <nav class="nav-links" aria-label="主导航">${links}</nav>
-            <div class="nav-user">
-                <span class="user-info">
+            <div class="user-menu" id="userMenu">
+                <button class="user-menu-trigger" id="userMenuToggle" type="button" aria-haspopup="true">
                     <span class="avatar">${escapeHtml((u.username || '?').slice(0, 1))}</span>
                     <span class="user-name">${escapeHtml(u.username)}</span>
-                    ${u.isAdmin ? '<span class="admin-tag">管理员</span>' : ''}
-                </span>
-                <button class="btn btn-ghost btn-sm" id="navLogout">退出</button>
+                    <span class="user-caret">▾</span>
+                </button>
+                <div class="user-menu-pop" role="menu">
+                    <a class="user-menu-item" href="#/profile">个人中心</a>
+                    <a class="user-menu-item" href="#/submissions">我的提交</a>
+                    ${u.isAdmin ? '<a class="user-menu-item" href="back_platform.html">管理后台</a>' : ''}
+                    <button class="user-menu-item" id="navLogout" type="button">退出登录</button>
+                </div>
             </div>
         `;
+        nav.querySelector('#userMenuToggle').onclick = (e) => {
+            e.stopPropagation();
+            document.getElementById('userMenu').classList.toggle('open');
+        };
         nav.querySelector('#navLogout').onclick = async () => {
             if (await confirmDialog('确定要退出吗？')) {
                 try {
@@ -82,6 +162,7 @@ export function renderNav() {
                 store.clearUser();
                 location.hash = '#/login';
                 renderNav();
+                renderSidebar();
             }
         };
     } else {

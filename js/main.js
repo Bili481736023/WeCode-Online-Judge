@@ -1,6 +1,6 @@
 import { store } from './store.js';
 import { initRouter } from './router.js';
-import { authApi } from './api.js';
+import { authApi, settingsApi } from './api.js';
 import { renderNav } from './ui.js';
 
 async function init() {
@@ -13,6 +13,13 @@ async function init() {
     } catch (err) {
         // 未登录是正常情况（401），无需处理
         store.clearUser();
+    }
+
+    try {
+        const settings = await settingsApi.get();
+        if (settings && typeof settings === 'object') store.setSettings(settings);
+    } catch (err) {
+        // 设置读取失败时保持默认全部开启
     }
 
     renderNav();

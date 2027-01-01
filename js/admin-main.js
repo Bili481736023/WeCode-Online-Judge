@@ -18,7 +18,7 @@
  *   - 认证：启动时 GET /me 恢复会话，POST /login / POST /logout 走 Cookie 会话
  *   - 监控：定时轮询 GET /admin/monitor（CPU / 内存 / 磁盘 / 网络 / GPU、
  *           判题队列、在线状态、动态流）
- *   - 管理：/users /problems /tags 及增删改接口
+ *   - 管理：/users /problems /tags /settings /admin/content 及增删改接口
  * 本文件不包含任何演示数据、模拟器或前端伪装的指标。
  * ========================================================================= */
 
@@ -169,6 +169,7 @@ const SPEC = {
     memTotalMB: 0,
     swapTotalMB: 0,
     gpuModel: '',
+    gpuNames: [],
     vramTotalMB: 0,
     diskTotalGB: 0,
     diskUsedGB: 0,
@@ -195,6 +196,10 @@ const state = {
     users: [],
     problems: [],
     tags: [],
+    settings: null,
+    content: { trainings: [], contests: [], discussions: [], articles: [] },
+    contentTab: 'trainings',
+    problemEditor: null,
     events: [],
     eventVersion: 0,
     _eventVersion: -1,
@@ -511,6 +516,7 @@ function currentPageLabel() {
     const map = {
         monitor: '管理后台 · 系统监控', online: '管理后台 · 在线用户',
         users: '管理后台 · 用户管理', problems: '管理后台 · 题目管理', tags: '管理后台 · 标签管理',
+        content: '管理后台 · 内容管理', settings: '管理后台 · 系统设置',
     };
     return map[state.panel] || '管理后台';
 }
@@ -732,13 +738,18 @@ function renderServerInfo() {
         setText('infoOs', SPEC.os);
         setText('infoKernel', SPEC.kernel);
         setText('infoCpu', (SPEC.cpuModel || '未知处理器') + ' · ' + SPEC.cores + ' 核');
+        const infoGpuEl = document.getElementById('infoGpu');
+        if (infoGpuEl) infoGpuEl.title = state.live.gpu ? SPEC.gpuNames.join(' / ') : '';
         setText('infoGpu', state.live.gpu
-            ? (SPEC.gpuModel + (SPEC.vramTotalMB > 0 ? ' · ' + Math.round(SPEC.vramTotalMB / 1024) + ' GB' : ''))
+            ? ((SPEC.gpuNames.length ? SPEC.gpuNames.join(' + ') : SPEC.gpuModel) + (SPEC.vramTotalMB > 0 ? ' · ' + Math.round(SPEC.vramTotalMB / 1024) + ' GB' : ''))
             : '未检测到可用 GPU');
         setText('infoMem', fmtGB(SPEC.memTotalMB * 1048576) + ' 物理内存');
         setText('infoRuntime', 'Python ' + (state.live.python || '—'));
+        const gpuCardSubEl = document.getElementById('gpuCardSub');
+        if (gpuCardSubEl) gpuCardSubEl.title = state.live.gpu ? SPEC.gpuNames.join(' / ') : '';
         setText('gpuCardSub', state.live.gpu
-            ? (SPEC.gpuModel.replace(/^(NVIDIA|AMD|Intel)\s+/i, '') + (SPEC.vramTotalMB > 0 ? ' · ' + Math.round(SPEC.vramTotalMB / 1024) + ' GB' : ''))
+            ? (SPEC.gpuModel.replace(/^(NVIDIA|AMD|Intel)\s+/i, '') + (SPEC.vramTotalMB > 0 ? ' · ' + Math.round(SPEC.vramTotalMB / 1024) + ' GB' : '') +
+               (SPEC.gpuNames.length > 1 ? ' · 共 ' + SPEC.gpuNames.length + ' 块 GPU' : ''))
             : '未检测到可用 GPU');
         setText('coreCardSub', SPEC.cores + ' 个逻辑核心 · ' + (SPEC.cpuModel || ''));
     }
@@ -979,7 +990,7 @@ function renderProblems() {
     setText('problemsCount', '共 ' + state.problems.length + ' 题');
     setText('navProblemsBadge', String(state.problems.length));
     if (!state.problems.length) {
-        list.innerHTML = '<div class="empty"><b>暂无题目</b>可通过右侧表单添加第一道题目</div>';
+        list.innerHTML = '<div class="empty"><b>暂无题目</b>可点击右上角「新建题目」添加第一道题目</div>';
         return;
     }
     const sorted = state.problems.slice().sort(function (a, b) { return a.id - b.id; });
@@ -993,7 +1004,10 @@ function renderProblems() {
             (p.timeLimit ? '<span>时限 ' + esc(p.timeLimit) + ' ms</span>' : '') +
             tags.map(function (t) { return '<span class="chip">' + esc(t) + '</span>'; }).join('') +
             '</div></div>' +
+            '<div class="prob-actions">' +
+            '<button type="button" class="btn btn-sm btn-outline" data-edit-problem="' + p.id + '">编辑</button>' +
             '<button type="button" class="btn btn-sm btn-danger" data-del-problem="' + p.id + '">删除</button>' +
+            '</div>' +
             '</div>';
     }).join('');
 }
@@ -1028,6 +1042,7 @@ function switchPanel(panel, silent) {
     const titles = {
         monitor: ['系统监控', '监控中心'], online: ['在线用户', '监控中心'],
         users: ['用户管理', '内容管理'], problems: ['题目管理', '内容管理'], tags: ['标签管理', '内容管理'],
+        content: ['内容管理', '内容管理'], settings: ['系统设置', '系统'],
     };
     const t = titles[panel] || titles.monitor;
     setText('tbTitle', t[0]);
@@ -1050,9 +1065,16 @@ function switchPanel(panel, silent) {
     } else if (panel === 'users') {
         renderUsers();
     } else if (panel === 'problems') {
+        if (!state.problemEditor) showProblemListView();
         renderProblems();
     } else if (panel === 'tags') {
         renderTags();
+    } else if (panel === 'content') {
+        renderContent();
+        loadContent();
+    } else if (panel === 'settings') {
+        renderSettings();
+        loadSettings();
     }
     if (state.me) {
         const meU = state.users.find(function (u) { return u.id === state.me.id; });
@@ -1136,6 +1158,7 @@ function applyLiveMonitor(data, initial) {
         SPEC.vramTotalMB = 0;
     }
     if (gpu && gpu.name) SPEC.gpuModel = gpu.name;
+    SPEC.gpuNames = gpuList ? gpuList.map(function (g) { return g && g.name; }).filter(Boolean) : [];
     state.live.gpu = !!gpu;
     state.live.gpuVendor = (gpu && gpu.vendor) || '';
     state.live.gpuSource = (gpu && gpu.source) || '';
@@ -1296,6 +1319,24 @@ function updateNavBadges() {
     setText('navUsersBadge', String(state.users.length));
     setText('navProblemsBadge', String(state.problems.length));
     setText('navTagsBadge', String(state.tags.length));
+    setText('navContentBadge', String(contentTotal()));
+}
+
+function contentTotal() {
+    const c = state.content || {};
+    return ['trainings', 'contests', 'discussions', 'articles'].reduce(function (sum, k) {
+        return sum + (Array.isArray(c[k]) ? c[k].length : 0);
+    }, 0);
+}
+
+function normalizeContent(raw) {
+    const out = { trainings: [], contests: [], discussions: [], articles: [] };
+    if (raw && typeof raw === 'object') {
+        ['trainings', 'contests', 'discussions', 'articles'].forEach(function (k) {
+            out[k] = Array.isArray(raw[k]) ? raw[k] : [];
+        });
+    }
+    return out;
 }
 function renderTickUI() {
     updateNavBadges();
@@ -1439,8 +1480,12 @@ async function enterApp(user) {
             api('/users').catch(function () { return []; }),
             api('/problems').catch(function () { return []; }),
             api('/tags').catch(function () { return []; }),
+            api('/settings').catch(function () { return null; }),
+            api('/admin/content').catch(function () { return null; }),
         ]);
         const users = results[0], problems = results[1], tags = results[2];
+        state.settings = results[3] || null;
+        if (results[4] && typeof results[4] === 'object') state.content = normalizeContent(results[4]);
         state.users = (Array.isArray(users) ? users : []).map(normalizeUser);
         const meU = state.users.find(function (u) { return u.id === state.me.id; });
         if (meU) {
@@ -1524,6 +1569,9 @@ async function handleLogout() {
     state.users = [];
     state.problems = [];
     state.tags = [];
+    state.settings = null;
+    state.content = { trainings: [], contests: [], discussions: [], articles: [] };
+    state.problemEditor = null;
     state.live.api = false;
     const app = document.getElementById('appView');
     if (app) app.classList.add('hidden');
@@ -1619,49 +1667,6 @@ async function handleCreateUser(e) {
     }
 }
 
-async function handleAddProblem(e) {
-    e.preventDefault();
-    const title = ($('#pTitle') && $('#pTitle').value.trim()) || '';
-    const category = ($('#pCategory') && $('#pCategory').value.trim()) || '';
-    const difficulty = ($('#pDifficulty') && $('#pDifficulty').value) || '普及';
-    const description = ($('#pDesc') && $('#pDesc').value.trim()) || '';
-    const exampleInput = ($('#pInput') && $('#pInput').value.trim()) || '';
-    const exampleOutput = ($('#pOutput') && $('#pOutput').value.trim()) || '';
-    const tagsRaw = ($('#pTags') && $('#pTags').value.trim()) || '';
-    const timeLimit = Math.max(500, parseInt(($('#pTimeLimit') && $('#pTimeLimit').value) || '2000', 10) || 2000);
-    const tags = tagsRaw ? tagsRaw.split(',').map(function (s) { return s.trim(); }).filter(Boolean) : [];
-    if (!title) return toast('请填写题目标题', 'error');
-    if (!category) return toast('请填写题目分类', 'error');
-    if (!description) return toast('请填写题目描述', 'error');
-
-    const form = document.getElementById('addProblemForm');
-    const btn = form ? form.querySelector('button[type="submit"]') : null;
-    if (btn) btn.disabled = true;
-    const payload = {
-        title: title, category: category, difficulty: difficulty, description: description,
-        exampleInput: exampleInput || '无', exampleOutput: exampleOutput || '无',
-        tags: tags, timeLimit: timeLimit,
-        testCases: [{ input: exampleInput || '无', output: exampleOutput || '无' }],
-    };
-    try {
-        await api('/add_problem', { method: 'POST', body: JSON.stringify(payload) });
-        await reloadLiveCollection('problems');
-        await reloadLiveCollection('tags');
-        toast('题目添加成功', 'success');
-        if (form) form.reset();
-        const tl = document.getElementById('pTimeLimit');
-        if (tl) tl.value = '2000';
-        const df = document.getElementById('pDifficulty');
-        if (df) df.value = '普及';
-        if (state.panel === 'problems') renderProblems();
-        renderTags();
-    } catch (err) {
-        toast(err.message || '添加失败', 'error');
-    } finally {
-        if (btn) btn.disabled = false;
-    }
-}
-
 async function handleDeleteProblem(id) {
     const p = state.problems.find(function (x) { return x.id === id; });
     if (!p) return;
@@ -1716,6 +1721,886 @@ async function handleDeleteTag(tag) {
         renderProblems();
     } catch (err) {
         toast(err.message || '删除失败', 'error');
+    }
+}
+
+/* =========================================================================
+ * 题目编辑器（洛谷风格题面编辑）
+ * ========================================================================= */
+const LP_DIFFICULTIES = ['入门', '普及-', '普及', '普及+/提高-', '提高', '提高+/省选-', '省选/NOI-', 'NOI/NOI+/CTS'];
+
+const LP_TOOLS = [
+    { cmd: 'undo', label: '↶', title: '撤销' },
+    { cmd: 'redo', label: '↷', title: '重做' },
+    { sep: true },
+    { cmd: 'bold', label: 'B', title: '加粗' },
+    { cmd: 'italic', label: 'I', title: '斜体' },
+    { cmd: 'strike', label: 'S', title: '删除线' },
+    { cmd: 'code', label: '</>', title: '行内代码' },
+    { cmd: 'codeblock', label: '```', title: '代码块' },
+    { cmd: 'quote', label: '引用', title: '引用' },
+    { cmd: 'ul', label: '•', title: '无序列表' },
+    { cmd: 'ol', label: '1.', title: '有序列表' },
+    { cmd: 'link', label: '链接', title: '插入链接' },
+    { cmd: 'image', label: '图片', title: '插入图片' },
+    { cmd: 'table', label: '表格', title: '插入表格' },
+    { cmd: 'hr', label: '—', title: '分隔线' },
+    { cmd: 'math', label: 'Σ', title: '数学公式' },
+];
+
+function lpToolbarHtml() {
+    return LP_TOOLS.map(function (t) {
+        if (t.sep) return '<span class="lp-tool-sep"></span>';
+        return '<button type="button" class="lp-tool lp-tool-' + t.cmd + '" data-md-cmd="' + t.cmd + '" title="' + esc(t.title) + '">' + esc(t.label) + '</button>';
+    }).join('') +
+        '<span class="lp-tool-right">' +
+            '<button type="button" class="lp-tool lp-tool-text" data-md-preview-toggle title="切换预览">预览</button>' +
+            '<button type="button" class="lp-tool lp-tool-text" data-md-fullscreen title="全屏编辑">全屏</button>' +
+        '</span>';
+}
+
+function lpMdFieldHtml(id, label, value, placeholder) {
+    return (
+        '<div class="lp-field">' +
+            '<label class="lp-label" for="' + id + '">' + esc(label) + '</label>' +
+            '<div class="lp-control">' +
+                '<div class="lp-md" data-md-wrap>' +
+                    '<div class="lp-toolbar">' + lpToolbarHtml() + '</div>' +
+                    '<div class="lp-md-body">' +
+                        '<div class="lp-editor-pane">' +
+                            '<div class="lp-gutter" aria-hidden="true"></div>' +
+                            '<textarea id="' + id + '" class="lp-textarea" spellcheck="false" placeholder="' + esc(placeholder || '') + '">' + esc(value || '') + '</textarea>' +
+                        '</div>' +
+                        '<div class="lp-preview md-body" data-md-preview></div>' +
+                    '</div>' +
+                    '<div class="lp-md-foot">' +
+                        '<span class="lp-count" data-md-count>字数统计：0 字符</span>' +
+                        '<label class="lp-sync"><input type="checkbox" data-md-nosync /> 禁止滚动同步</label>' +
+                        '<button type="button" class="lp-linkbtn" data-md-top>回到顶部</button>' +
+                    '</div>' +
+                '</div>' +
+            '</div>' +
+        '</div>'
+    );
+}
+
+function lpSampleRowHtml(s, idx) {
+    s = s || { input: '', output: '' };
+    return (
+        '<div class="lp-sample" data-sample>' +
+            '<div class="lp-sample-head"><span data-sample-title>样例组 #' + (idx + 1) + '</span>' +
+            '<button type="button" class="lp-x" data-remove-sample title="删除样例">×</button></div>' +
+            '<div class="lp-sample-grid">' +
+                '<label class="lp-sample-cell"><span>样例输入</span><textarea class="lp-sample-area" data-sample-input spellcheck="false" placeholder="样例输入">' + esc(s.input || '') + '</textarea></label>' +
+                '<label class="lp-sample-cell"><span>样例输出</span><textarea class="lp-sample-area" data-sample-output spellcheck="false" placeholder="样例输出">' + esc(s.output || '') + '</textarea></label>' +
+            '</div>' +
+        '</div>'
+    );
+}
+
+function lpTestRowHtml(tc, idx) {
+    tc = tc || { input: '', output: '' };
+    return (
+        '<div class="lp-sample" data-test-row>' +
+            '<div class="lp-sample-head"><span data-test-title>测试点 #' + (idx + 1) + '</span>' +
+            '<button type="button" class="lp-x" data-remove-test title="删除测试点">×</button></div>' +
+            '<div class="lp-sample-grid">' +
+                '<label class="lp-sample-cell"><span>输入数据</span><textarea class="lp-sample-area" data-test-input spellcheck="false" placeholder="输入数据">' + esc(tc.input || '') + '</textarea></label>' +
+                '<label class="lp-sample-cell"><span>输出数据</span><textarea class="lp-sample-area" data-test-output spellcheck="false" placeholder="输出数据">' + esc(tc.output || '') + '</textarea></label>' +
+            '</div>' +
+        '</div>'
+    );
+}
+
+function lpVal(id) {
+    const el = document.getElementById(id);
+    return el ? el.value : '';
+}
+
+function lpSwitchTab(name) {
+    const root = document.getElementById('problemEditorView');
+    if (!root) return;
+    root.querySelectorAll('[data-lp-tab]').forEach(function (b) {
+        b.classList.toggle('active', b.dataset.lpTab === name);
+    });
+    root.querySelectorAll('[data-tab-panel]').forEach(function (p) {
+        p.classList.toggle('hidden', p.dataset.tabPanel !== name);
+    });
+    if (state.problemEditor) state.problemEditor.tab = name;
+}
+
+function buildProblemEditorHtml(mode, data) {
+    const d = data || {};
+    const samples = Array.isArray(d.samples) && d.samples.length ? d.samples : [{ input: '', output: '' }];
+    const tests = Array.isArray(d.testCases) ? d.testCases : [];
+    const tags = Array.isArray(d.tags) ? d.tags : [];
+    const title = mode === 'edit' ? '编辑题目 #' + (d.id != null ? d.id : '') : '新建题目';
+    const diff = d.difficulty || '普及';
+    const existingTags = state.tags.length
+        ? '多个标签用逗号分隔，现有 ' + state.tags.length + ' 个标签可在「标签管理」中查看'
+        : '可输入新标签，用逗号分隔';
+    return (
+        '<div class="lp-editor">' +
+            '<div class="lp-head">' +
+                '<div class="lp-title-row">' +
+                    '<button type="button" class="lp-back" id="backToProblemsBtn">← 题目列表</button>' +
+                    '<h2 class="lp-title">' + esc(title) + '</h2>' +
+                '</div>' +
+                '<div class="lp-tabs">' +
+                    '<button type="button" class="lp-tab active" data-lp-tab="statement">题面设置</button>' +
+                    '<button type="button" class="lp-tab" data-lp-tab="config">评测配置</button>' +
+                '</div>' +
+            '</div>' +
+            '<div class="lp-body">' +
+                '<div class="lp-tab-panel" data-tab-panel="statement">' +
+                    '<div class="lp-field">' +
+                        '<label class="lp-label" for="lpTitle">题目名称</label>' +
+                        '<div class="lp-control"><input type="text" id="lpTitle" class="lp-input" maxlength="120" placeholder="请输入题目名称" value="' + esc(d.title || '') + '" /></div>' +
+                    '</div>' +
+                    lpMdFieldHtml('lpBackground', '题目背景', d.background, '可留空，补充题目的背景故事') +
+                    lpMdFieldHtml('lpDescription', '题目描述', d.description, '详细描述题目要求…') +
+                    lpMdFieldHtml('lpInputFormat', '输入格式', d.inputFormat, '说明输入数据的格式') +
+                    lpMdFieldHtml('lpOutputFormat', '输出格式', d.outputFormat, '说明输出数据的格式') +
+                    '<div class="lp-field">' +
+                        '<label class="lp-label">样例</label>' +
+                        '<div class="lp-control">' +
+                            '<div class="lp-samples-head"><span class="lp-sublabel">样例组</span><button type="button" class="lp-linkbtn" id="addSampleBtn">添加</button></div>' +
+                            '<div class="lp-samples" id="sampleRows">' + samples.map(lpSampleRowHtml).join('') + '</div>' +
+                        '</div>' +
+                    '</div>' +
+                    lpMdFieldHtml('lpHint', '提示说明', d.hint, '提示、数据范围或补充说明') +
+                    '<div class="lp-hint">注意填入数据范围</div>' +
+                '</div>' +
+                '<div class="lp-tab-panel hidden" data-tab-panel="config">' +
+                    '<div class="lp-field"><label class="lp-label" for="lpCategory">分类</label><div class="lp-control"><input type="text" id="lpCategory" class="lp-input" maxlength="40" placeholder="例如：数组" value="' + esc(d.category || '') + '" /></div></div>' +
+                    '<div class="lp-field"><label class="lp-label" for="lpDifficulty">难度</label><div class="lp-control"><select id="lpDifficulty" class="lp-input">' +
+                        LP_DIFFICULTIES.map(function (x) {
+                            return '<option value="' + esc(x) + '"' + (x === diff ? ' selected' : '') + '>' + esc(x) + '</option>';
+                        }).join('') +
+                    '</select></div></div>' +
+                    '<div class="lp-field"><label class="lp-label" for="lpTimeLimit">时间限制</label><div class="lp-control lp-inline"><input type="number" id="lpTimeLimit" class="lp-input" min="500" step="500" value="' + esc(d.timeLimit || 2000) + '" /><span class="lp-unit">ms</span></div></div>' +
+                    '<div class="lp-field"><label class="lp-label" for="lpTags">标签</label><div class="lp-control"><input type="text" id="lpTags" class="lp-input" placeholder="例如：数组,哈希表" value="' + esc(tags.join(',')) + '" /><div class="lp-hint">' + esc(existingTags) + '</div></div></div>' +
+                    '<div class="lp-field"><label class="lp-label">测试数据</label><div class="lp-control">' +
+                        '<div class="lp-samples-head"><span class="lp-sublabel">测试点</span><button type="button" class="lp-linkbtn" id="addTestBtn">添加</button></div>' +
+                        '<div class="lp-samples" id="testRows">' + tests.map(lpTestRowHtml).join('') + '</div>' +
+                        '<div class="lp-hint">' + (mode === 'edit' ? '修改后保存将整体替换题目目录下的 testcases/ 数据；不添加测试点则保持原有测试数据不变。' : '可留空，保存时默认取第一组样例作为测试点。') + '</div>' +
+                    '</div></div>' +
+                '</div>' +
+                '<div class="lp-foot">' +
+                    '<button type="button" class="lp-save" id="saveProblemBtn">保存</button>' +
+                    '<button type="button" class="lp-ghost" id="cancelProblemBtn">取消</button>' +
+                '</div>' +
+            '</div>' +
+        '</div>'
+    );
+}
+
+function applyMdCommand(ta, cmd) {
+    ta.focus();
+    if (cmd === 'undo' || cmd === 'redo') {
+        try { document.execCommand(cmd); } catch (e) {}
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        return;
+    }
+    const start = ta.selectionStart;
+    const end = ta.selectionEnd;
+    const value = ta.value;
+    const selected = value.slice(start, end);
+
+    function surround(prefix, suffix, placeholder) {
+        const text = selected || placeholder;
+        ta.value = value.slice(0, start) + prefix + text + suffix + value.slice(end);
+        const s = start + prefix.length;
+        ta.setSelectionRange(s, s + text.length);
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    if (cmd === 'bold') return surround('**', '**', '加粗文字');
+    if (cmd === 'italic') return surround('*', '*', '斜体文字');
+    if (cmd === 'strike') return surround('~~', '~~', '删除文字');
+    if (cmd === 'code') return surround('`', '`', '代码');
+    if (cmd === 'math') return surround('$', '$', 'x^2');
+    if (cmd === 'codeblock') return surround('```\n', '\n```', selected || '代码');
+    if (cmd === 'link') return surround('[', '](https://)', selected || '链接文字');
+    if (cmd === 'image') return surround('![', '](https://)', selected || '图片描述');
+
+    if (cmd === 'quote' || cmd === 'ul' || cmd === 'ol') {
+        let lineStart = value.lastIndexOf('\n', start - 1) + 1;
+        let lineEnd = value.indexOf('\n', end);
+        if (lineEnd === -1) lineEnd = value.length;
+        const lines = value.slice(lineStart, lineEnd).split('\n');
+        const replaced = lines.map(function (line, i) {
+            if (cmd === 'quote') return '> ' + line;
+            if (cmd === 'ul') return '- ' + line;
+            return (i + 1) + '. ' + line;
+        }).join('\n');
+        ta.value = value.slice(0, lineStart) + replaced + value.slice(lineEnd);
+        ta.setSelectionRange(lineStart, lineStart + replaced.length);
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        return;
+    }
+
+    let tpl = '';
+    if (cmd === 'table') tpl = '\n| 列 1 | 列 2 |\n| --- | --- |\n| 内容 | 内容 |\n';
+    else if (cmd === 'hr') tpl = '\n---\n';
+    if (tpl) {
+        ta.value = value.slice(0, start) + tpl + value.slice(end);
+        const pos = start + tpl.length;
+        ta.setSelectionRange(pos, pos);
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+}
+
+function initMarkdownEditor(wrap) {
+    const ta = wrap.querySelector('.lp-textarea');
+    if (!ta) return;
+    const preview = wrap.querySelector('[data-md-preview]');
+    const gutter = wrap.querySelector('.lp-gutter');
+    const count = wrap.querySelector('[data-md-count]');
+    const nosync = wrap.querySelector('[data-md-nosync]');
+    const previewBtn = wrap.querySelector('[data-md-preview-toggle]');
+    const fsBtn = wrap.querySelector('[data-md-fullscreen]');
+
+    function syncGutter() {
+        const lines = ta.value.split('\n').length;
+        let out = '';
+        for (let i = 1; i <= lines; i++) out += i + '\n';
+        gutter.textContent = out;
+        gutter.scrollTop = ta.scrollTop;
+    }
+    function renderPreview() {
+        const html = window.WOJMarkdown ? window.WOJMarkdown.render(ta.value) : '';
+        preview.innerHTML = html || '<div class="lp-preview-empty">预览区</div>';
+    }
+    function update() {
+        syncGutter();
+        renderPreview();
+        if (count) count.textContent = '字数统计：' + ta.value.length + ' 字符';
+    }
+
+    ta.addEventListener('input', update);
+    ta.addEventListener('scroll', function () {
+        gutter.scrollTop = ta.scrollTop;
+        if (nosync && nosync.checked) return;
+        const denom = ta.scrollHeight - ta.clientHeight;
+        const pdenom = preview.scrollHeight - preview.clientHeight;
+        if (denom <= 0 || pdenom <= 0) return;
+        preview.scrollTop = (ta.scrollTop / denom) * pdenom;
+    });
+    ta.addEventListener('keydown', function (e) {
+        if (e.key !== 'Tab') return;
+        e.preventDefault();
+        const s = this.selectionStart, en = this.selectionEnd;
+        this.setRangeText('    ', s, en, 'end');
+        this.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    wrap.querySelectorAll('[data-md-cmd]').forEach(function (btn) {
+        btn.addEventListener('mousedown', function (e) { e.preventDefault(); });
+        btn.addEventListener('click', function () { applyMdCommand(ta, btn.dataset.mdCmd); });
+    });
+    if (previewBtn) previewBtn.addEventListener('click', function () {
+        wrap.classList.toggle('no-preview');
+        previewBtn.classList.toggle('active', wrap.classList.contains('no-preview'));
+    });
+    if (fsBtn) fsBtn.addEventListener('click', function () {
+        wrap.classList.toggle('is-fullscreen');
+        const on = wrap.classList.contains('is-fullscreen');
+        fsBtn.classList.toggle('active', on);
+        fsBtn.textContent = on ? '退出' : '全屏';
+        if (on) setTimeout(function () { ta.focus(); }, 20);
+    });
+    const topBtn = wrap.querySelector('[data-md-top]');
+    if (topBtn) topBtn.addEventListener('click', function () {
+        ta.scrollTop = 0;
+        ta.focus();
+        ta.setSelectionRange(0, 0);
+    });
+    update();
+}
+
+function lpRenumber(wrap, selector, prefix) {
+    wrap.querySelectorAll(selector).forEach(function (el, idx) {
+        el.textContent = prefix + (idx + 1);
+    });
+}
+
+function initProblemEditor() {
+    const root = document.getElementById('problemEditorView');
+    if (!root) return;
+    root.querySelectorAll('[data-md-wrap]').forEach(initMarkdownEditor);
+
+    root.querySelectorAll('[data-lp-tab]').forEach(function (tab) {
+        tab.addEventListener('click', function () { lpSwitchTab(tab.dataset.lpTab); });
+    });
+
+    const backBtn = document.getElementById('backToProblemsBtn');
+    if (backBtn) backBtn.onclick = tryCloseProblemEditor;
+    const cancelBtn = document.getElementById('cancelProblemBtn');
+    if (cancelBtn) cancelBtn.onclick = tryCloseProblemEditor;
+
+    const addSample = document.getElementById('addSampleBtn');
+    if (addSample) addSample.onclick = function () {
+        const wrap = document.getElementById('sampleRows');
+        wrap.insertAdjacentHTML('beforeend', lpSampleRowHtml({ input: '', output: '' }, wrap.children.length));
+        lpRenumber(wrap, '[data-sample-title]', '样例组 #');
+    };
+    const addTest = document.getElementById('addTestBtn');
+    if (addTest) addTest.onclick = function () {
+        const wrap = document.getElementById('testRows');
+        wrap.insertAdjacentHTML('beforeend', lpTestRowHtml({ input: '', output: '' }, wrap.children.length));
+        lpRenumber(wrap, '[data-test-title]', '测试点 #');
+    };
+
+    root.onclick = function (e) {
+        const target = e.target;
+        if (!target || !target.closest) return;
+        const rmSample = target.closest('[data-remove-sample]');
+        if (rmSample) {
+            const row = rmSample.closest('[data-sample]');
+            const wrap = row.parentElement;
+            if (wrap.children.length <= 1) {
+                wrap.querySelectorAll('textarea').forEach(function (t) { t.value = ''; });
+            } else {
+                row.remove();
+                lpRenumber(wrap, '[data-sample-title]', '样例组 #');
+            }
+            return;
+        }
+        const rmTest = target.closest('[data-remove-test]');
+        if (rmTest) {
+            const row = rmTest.closest('[data-test-row]');
+            const wrap = row.parentElement;
+            row.remove();
+            lpRenumber(wrap, '[data-test-title]', '测试点 #');
+        }
+    };
+
+    const saveBtn = document.getElementById('saveProblemBtn');
+    if (saveBtn) saveBtn.onclick = saveProblemEditor;
+}
+
+async function saveProblemEditor() {
+    const root = document.getElementById('problemEditorView');
+    if (!root) return;
+    const title = lpVal('lpTitle').trim();
+    if (!title) { lpSwitchTab('statement'); toast('请填写题目名称', 'error'); return; }
+    const description = lpVal('lpDescription').trim();
+    if (!description) { lpSwitchTab('statement'); toast('请填写题目描述', 'error'); return; }
+
+    const samples = [];
+    root.querySelectorAll('[data-sample]').forEach(function (row) {
+        const inp = row.querySelector('[data-sample-input]').value;
+        const outp = row.querySelector('[data-sample-output]').value;
+        if (inp.trim() || outp.trim()) samples.push({ input: inp, output: outp });
+    });
+    const testCases = [];
+    root.querySelectorAll('[data-test-row]').forEach(function (row) {
+        testCases.push({
+            input: row.querySelector('[data-test-input]').value,
+            output: row.querySelector('[data-test-output]').value,
+        });
+    });
+    if (!samples.length && !testCases.length) {
+        lpSwitchTab('statement');
+        toast('请至少填写一组样例，或在「评测配置」中添加测试数据', 'error');
+        return;
+    }
+
+    const tagsRaw = lpVal('lpTags').trim();
+    const tags = tagsRaw ? tagsRaw.split(/[,，]/).map(function (s) { return s.trim(); }).filter(Boolean) : [];
+    let timeLimit = parseInt(lpVal('lpTimeLimit') || '2000', 10);
+    if (!(timeLimit >= 500)) timeLimit = 2000;
+
+    const payload = {
+        title: title,
+        category: lpVal('lpCategory').trim() || '未分类',
+        difficulty: lpVal('lpDifficulty') || '普及',
+        background: lpVal('lpBackground'),
+        description: description,
+        inputFormat: lpVal('lpInputFormat'),
+        outputFormat: lpVal('lpOutputFormat'),
+        hint: lpVal('lpHint'),
+        samples: samples,
+        tags: tags,
+        timeLimit: timeLimit,
+    };
+    if (testCases.length) payload.testCases = testCases;
+    const mode = state.problemEditor ? state.problemEditor.mode : 'create';
+    if (mode === 'edit') payload.problemId = state.problemEditor.id;
+
+    const btn = document.getElementById('saveProblemBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+    try {
+        if (mode === 'edit') {
+            await api('/update_problem', { method: 'POST', body: JSON.stringify(payload) });
+        } else {
+            await api('/add_problem', { method: 'POST', body: JSON.stringify(payload) });
+        }
+        await reloadLiveCollection('problems');
+        await reloadLiveCollection('tags');
+        toast(mode === 'edit' ? '题目已保存' : '题目创建成功', 'success');
+        closeProblemEditor();
+        if (state.panel === 'problems') renderProblems();
+        renderTags();
+    } catch (err) {
+        toast(err.message || '保存失败', 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '保存'; }
+    }
+}
+
+function showProblemListView() {
+    const view = document.getElementById('problemEditorView');
+    const list = document.getElementById('problemListView');
+    if (view) view.classList.add('hidden');
+    if (list) list.classList.remove('hidden');
+}
+
+function closeProblemEditor() {
+    state.problemEditor = null;
+    const view = document.getElementById('problemEditorView');
+    const list = document.getElementById('problemListView');
+    if (view) { view.innerHTML = ''; view.classList.add('hidden'); }
+    if (list) list.classList.remove('hidden');
+    renderProblems();
+}
+
+async function tryCloseProblemEditor() {
+    const ok = await confirmDialog({
+        title: '返回题目列表？',
+        desc: '当前尚未保存的修改将丢失。',
+        confirmText: '返回列表',
+        danger: true,
+    });
+    if (!ok) return;
+    closeProblemEditor();
+}
+
+async function openProblemEditor(mode, problemId) {
+    state.problemEditor = { mode: mode, id: problemId || null, tab: 'statement' };
+    const list = document.getElementById('problemListView');
+    const view = document.getElementById('problemEditorView');
+    if (list) list.classList.add('hidden');
+    if (view) {
+        view.classList.remove('hidden');
+        view.innerHTML = '<div class="lp-editor"><div class="lp-loading">加载题目数据中…</div></div>';
+    }
+    let data = null;
+    if (mode === 'edit') {
+        try {
+            data = await api('/admin/problem/' + encodeURIComponent(problemId));
+        } catch (err) {
+            toast(err.message || '加载失败', 'error');
+            closeProblemEditor();
+            return;
+        }
+    }
+    if (!state.problemEditor) return;
+    if (view) view.innerHTML = buildProblemEditorHtml(mode, data);
+    initProblemEditor();
+}
+
+/* =========================================================================
+ * 内容管理
+ * ========================================================================= */
+const CONTENT_META = {
+    trainings: { label: '训练题单', empty: '暂无训练题单' },
+    contests: { label: '比赛', empty: '暂无比赛' },
+    discussions: { label: '讨论', empty: '暂无讨论' },
+    articles: { label: '文章', empty: '暂无文章' },
+};
+
+function fmtDateTime(v) {
+    if (!v) return '—';
+    const d = new Date(v);
+    if (isNaN(d.getTime())) return String(v).replace('T', ' ').slice(0, 16);
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+
+function toDateTimeLocal(v) {
+    if (!v) return '';
+    const d = new Date(v);
+    if (isNaN(d.getTime())) return String(v).slice(0, 16);
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+
+function contestPill(c) {
+    const now = Date.now();
+    const start = new Date(c.startTime).getTime();
+    const end = new Date(c.endTime).getTime();
+    if (now < start) return { cls: 'upcoming', label: '未开始' };
+    if (now <= end) return { cls: 'running', label: '进行中' };
+    return { cls: 'ended', label: '已结束' };
+}
+
+function contentItems(type) {
+    const list = (state.content && Array.isArray(state.content[type])) ? state.content[type] : [];
+    const out = list.map(function (it) {
+        const copy = Object.assign({}, it);
+        if (type === 'discussions') {
+            const replies = Array.isArray(it.replies) ? it.replies : [];
+            let last = it.createdAt || '';
+            replies.forEach(function (r) {
+                if (r && r.createdAt && String(r.createdAt) > String(last)) last = r.createdAt;
+            });
+            copy.lastActivityAt = last;
+        }
+        return copy;
+    });
+    function timeOf(x) {
+        if (type === 'trainings') return x.createdAt || '';
+        if (type === 'contests') return x.startTime || '';
+        if (type === 'discussions') return x.lastActivityAt || '';
+        return x.createdAt || '';
+    }
+    out.sort(function (a, b) { return String(timeOf(b)).localeCompare(String(timeOf(a))); });
+    out.sort(function (a, b) { return (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0); });
+    return out;
+}
+
+function contentRowHtml(type, item) {
+    let sub = '';
+    let author = '';
+    let time = '';
+    let status = '';
+    if (type === 'trainings') {
+        sub = (Array.isArray(item.problemIds) ? item.problemIds.length : 0) + ' 道题';
+        author = item.createdByName || '—';
+        time = fmtDateTime(item.createdAt);
+    } else if (type === 'contests') {
+        sub = (Array.isArray(item.problemIds) ? item.problemIds.length : 0) + ' 道题 · ' +
+            fmtDateTime(item.startTime) + ' ~ ' + fmtDateTime(item.endTime);
+        author = item.createdByName || '—';
+        time = fmtDateTime(item.createdAt || item.startTime);
+        const st = contestPill(item);
+        status = '<span class="content-pill ' + st.cls + '">' + st.label + '</span>';
+    } else if (type === 'discussions') {
+        const replies = Array.isArray(item.replies) ? item.replies.length : 0;
+        sub = replies + ' 条回复';
+        author = item.authorName || '—';
+        time = fmtDateTime(item.lastActivityAt || item.createdAt);
+    } else {
+        sub = '约 ' + String(item.content || '').length + ' 字';
+        author = item.authorName || '—';
+        time = fmtDateTime(item.createdAt);
+    }
+    const pin = item.pinned ? '<span class="content-pill pin">置顶</span>' : '';
+    let actions = '';
+    actions += '<button type="button" class="btn btn-sm btn-soft" data-content-pin="' + item.id + '">' + (item.pinned ? '取消置顶' : '置顶') + '</button>';
+    if (type === 'discussions') actions += '<button type="button" class="btn btn-sm btn-soft" data-content-replies="' + item.id + '">回复</button>';
+    actions += '<button type="button" class="btn btn-sm btn-outline" data-content-edit="' + item.id + '">编辑</button>';
+    actions += '<button type="button" class="btn btn-sm btn-danger" data-content-del="' + item.id + '">删除</button>';
+    return '<tr>' +
+        '<td><div class="content-title">' + pin + '<span>' + esc(item.title || '未命名') + '</span></div><div class="content-sub">' + esc(sub) + '</div></td>' +
+        '<td>' + esc(author) + '</td>' +
+        '<td class="content-time">' + esc(time) + '</td>' +
+        '<td>' + (status || '<span class="content-pill neutral">正常</span>') + '</td>' +
+        '<td><div class="content-actions">' + actions + '</div></td>' +
+        '</tr>';
+}
+
+function renderContent() {
+    const type = state.contentTab || 'trainings';
+    const c = state.content || {};
+    ['trainings', 'contests', 'discussions', 'articles'].forEach(function (k) {
+        setText('tabCount-' + k, String(Array.isArray(c[k]) ? c[k].length : 0));
+    });
+    $$('#contentTabs .content-tab').forEach(function (btn) {
+        btn.classList.toggle('active', btn.dataset.contentTab === type);
+    });
+    const newBtn = document.getElementById('newContestAdminBtn');
+    if (newBtn) newBtn.style.display = type === 'contests' ? '' : 'none';
+    const body = document.getElementById('contentBody');
+    if (!body) return;
+    const rows = contentItems(type);
+    const empty = document.getElementById('contentEmpty');
+    const tableWrap = document.querySelector('#panel-content .table-scroll');
+    if (!rows.length) {
+        body.innerHTML = '';
+        if (tableWrap) tableWrap.classList.add('hidden');
+        if (empty) {
+            empty.classList.remove('hidden');
+            empty.innerHTML = '<b>' + CONTENT_META[type].empty + '</b>' +
+                (type === 'contests' ? '可点击右上角「新建比赛」发布' : '学生创建后会自动出现在这里') ;
+        }
+        return;
+    }
+    if (empty) empty.classList.add('hidden');
+    if (tableWrap) tableWrap.classList.remove('hidden');
+    body.innerHTML = rows.map(function (item) { return contentRowHtml(type, item); }).join('');
+}
+
+async function loadContent() {
+    try {
+        const raw = await api('/admin/content');
+        state.content = normalizeContent(raw);
+        updateNavBadges();
+        if (state.panel === 'content') renderContent();
+    } catch (err) {
+        if (state.panel === 'content') toast(err.message || '加载内容失败', 'error');
+    }
+}
+
+async function toggleContentPin(type, id) {
+    const item = (state.content[type] || []).find(function (x) { return x.id === id; });
+    if (!item) return;
+    try {
+        await api('/admin/content/update', {
+            method: 'POST',
+            body: JSON.stringify({ type: type, id: id, pinned: !item.pinned }),
+        });
+        toast(!item.pinned ? '已置顶' : '已取消置顶', 'success');
+        await loadContent();
+    } catch (err) {
+        toast(err.message || '操作失败', 'error');
+    }
+}
+
+async function deleteContent(type, id) {
+    const item = (state.content[type] || []).find(function (x) { return x.id === id; });
+    if (!item) return;
+    const ok = await confirmDialog({
+        title: '确定要删除这条' + CONTENT_META[type].label + '吗？',
+        desc: '「' + (item.title || '未命名').slice(0, 40) + '」将被永久删除，无法恢复。',
+        confirmText: '确认删除',
+        danger: true,
+    });
+    if (!ok) return;
+    try {
+        await api('/admin/content/delete', {
+            method: 'POST',
+            body: JSON.stringify({ type: type, id: id }),
+        });
+        toast('删除成功', 'success');
+        await loadContent();
+    } catch (err) {
+        toast(err.message || '删除失败', 'error');
+    }
+}
+
+function parseProblemIdList(text) {
+    return (String(text || '').match(/\d+/g) || []).map(Number).filter(function (n) { return n > 0; });
+}
+
+function closeModalRoot() {
+    const root = document.getElementById('modalRoot');
+    if (root) root.innerHTML = '';
+}
+
+function openContentEdit(type, item) {
+    const isNew = !item;
+    const it = item || {};
+    const root = document.getElementById('modalRoot');
+    if (!root) return;
+    const titleText = isNew ? '新建比赛' : '编辑' + CONTENT_META[type].label;
+
+    let fields = '<div class="field"><label for="ceTitle">标题</label><input type="text" id="ceTitle" maxlength="100" value="' + esc(it.title || '') + '" /></div>';
+    if (type === 'trainings') {
+        fields += '<div class="field"><label for="ceDesc">题单简介</label><textarea id="ceDesc" rows="3" maxlength="1000">' + esc(it.description || '') + '</textarea></div>';
+        fields += '<div class="field"><label for="ceProblems">题目列表 <span class="opt">（英文逗号分隔题号，如 1001,1002）</span></label><input type="text" id="ceProblems" value="' + esc((Array.isArray(it.problemIds) ? it.problemIds : []).join(',')) + '" /></div>';
+    } else if (type === 'contests') {
+        fields += '<div class="field"><label for="ceDesc">比赛说明</label><textarea id="ceDesc" rows="3" maxlength="2000">' + esc(it.description || '') + '</textarea></div>';
+        fields += '<div class="field-row"><div class="field"><label for="ceStart">开始时间</label><input type="datetime-local" id="ceStart" value="' + esc(toDateTimeLocal(it.startTime)) + '" /></div><div class="field"><label for="ceEnd">结束时间</label><input type="datetime-local" id="ceEnd" value="' + esc(toDateTimeLocal(it.endTime)) + '" /></div></div>';
+        fields += '<div class="field"><label for="ceProblems">题目列表 <span class="opt">（英文逗号分隔题号，如 1001,1002）</span></label><input type="text" id="ceProblems" value="' + esc((Array.isArray(it.problemIds) ? it.problemIds : []).join(',')) + '" /></div>';
+    } else {
+        fields += '<div class="field"><label for="ceContent">正文</label><textarea id="ceContent" rows="' + (type === 'articles' ? '12' : '8') + '">' + esc(it.content || '') + '</textarea></div>';
+    }
+
+    root.innerHTML = '<div class="modal-backdrop" id="contentModalBackdrop">' +
+        '<div class="modal modal-lg" role="dialog" aria-modal="true">' +
+            '<div class="modal-head modal-lg-head"><div><h4>' + esc(titleText) + '</h4><p>' + (isNew ? '发布后学生端比赛列表会立即显示' : '修改后立即生效') + '</p></div></div>' +
+            '<div class="modal-form">' + fields + '</div>' +
+            '<div class="modal-actions"><button type="button" class="btn btn-outline btn-sm" id="ceCancel">取消</button><button type="button" class="btn btn-primary btn-sm" id="ceSave">保存</button></div>' +
+        '</div>' +
+    '</div>';
+
+    const cancelBtn = $('#ceCancel', root);
+    if (cancelBtn) cancelBtn.onclick = closeModalRoot;
+    const backdrop = $('#contentModalBackdrop', root);
+    if (backdrop) backdrop.onclick = function (e) { if (e.target === backdrop) closeModalRoot(); };
+
+    const saveBtn = $('#ceSave', root);
+    if (!saveBtn) return;
+    saveBtn.onclick = async function () {
+        const title = ($('#ceTitle', root).value || '').trim();
+        if (!title) return toast('请填写标题', 'error');
+        const payload = { title: title };
+        if (type === 'trainings') {
+            payload.description = ($('#ceDesc', root).value || '').trim();
+            payload.problemIds = parseProblemIdList($('#ceProblems', root).value);
+            if (!payload.problemIds.length) return toast('请至少填写一个题号', 'error');
+        } else if (type === 'contests') {
+            payload.description = ($('#ceDesc', root).value || '').trim();
+            payload.startTime = $('#ceStart', root).value;
+            payload.endTime = $('#ceEnd', root).value;
+            if (!payload.startTime || !payload.endTime) return toast('请填写开始和结束时间', 'error');
+            payload.problemIds = parseProblemIdList($('#ceProblems', root).value);
+            if (!payload.problemIds.length) return toast('请至少填写一个题号', 'error');
+        } else {
+            payload.content = ($('#ceContent', root).value || '').trim();
+            if (!payload.content) return toast('请填写正文', 'error');
+        }
+        saveBtn.disabled = true;
+        try {
+            if (isNew) {
+                await api('/contests', { method: 'POST', body: JSON.stringify(payload) });
+            } else {
+                payload.type = type;
+                payload.id = it.id;
+                await api('/admin/content/update', { method: 'POST', body: JSON.stringify(payload) });
+            }
+            closeModalRoot();
+            toast(isNew ? '比赛已创建' : '保存成功', 'success');
+            await loadContent();
+        } catch (err) {
+            toast(err.message || '保存失败', 'error');
+            saveBtn.disabled = false;
+        }
+    };
+}
+
+function openDiscussionReplies(item) {
+    const replies = Array.isArray(item.replies) ? item.replies : [];
+    const root = document.getElementById('modalRoot');
+    if (!root) return;
+    const listHtml = replies.length ? replies.map(function (r) {
+        return '<div class="reply-admin-row">' +
+            '<div class="reply-admin-head"><span><b>' + esc(r.authorName || '匿名') + '</b> · ' + esc(fmtDateTime(r.createdAt)) + '</span>' +
+            '<button type="button" class="btn btn-sm btn-danger" data-del-reply="' + r.id + '">删除</button></div>' +
+            '<div class="reply-admin-content">' + esc(r.content || '') + '</div>' +
+            '</div>';
+    }).join('') : '<div class="empty"><b>暂无回复</b>该讨论还没有人回复</div>';
+
+    root.innerHTML = '<div class="modal-backdrop" id="repliesBackdrop">' +
+        '<div class="modal modal-lg" role="dialog" aria-modal="true">' +
+            '<div class="modal-head modal-lg-head"><div><h4>「' + esc(item.title || '未命名讨论') + '」的回复</h4><p>共 ' + replies.length + ' 条回复</p></div></div>' +
+            '<div class="replies-list">' + listHtml + '</div>' +
+            '<div class="modal-actions"><button type="button" class="btn btn-outline btn-sm" id="repliesClose">关闭</button></div>' +
+        '</div>' +
+    '</div>';
+
+    const closeBtn = $('#repliesClose', root);
+    if (closeBtn) closeBtn.onclick = closeModalRoot;
+    const backdrop = $('#repliesBackdrop', root);
+    if (backdrop) backdrop.onclick = function (e) { if (e.target === backdrop) closeModalRoot(); };
+
+    root.querySelectorAll('[data-del-reply]').forEach(function (btn) {
+        btn.onclick = async function () {
+            const ok = await confirmDialog({
+                title: '删除这条回复？',
+                desc: '删除后无法恢复。',
+                confirmText: '删除',
+                danger: true,
+            });
+            if (!ok) { openDiscussionReplies(item); return; }
+            try {
+                await api('/admin/content/delete_reply', {
+                    method: 'POST',
+                    body: JSON.stringify({ discussionId: item.id, replyId: Number(btn.dataset.delReply) }),
+                });
+                await loadContent();
+                const fresh = (state.content.discussions || []).find(function (d) { return d.id === item.id; });
+                toast('回复已删除', 'success');
+                if (fresh) openDiscussionReplies(fresh);
+                else closeModalRoot();
+            } catch (err) {
+                toast(err.message || '删除失败', 'error');
+                openDiscussionReplies(item);
+            }
+        };
+    });
+}
+
+/* =========================================================================
+ * 系统设置
+ * ========================================================================= */
+const FEATURE_META = [
+    { key: 'checkin', label: '每日签到', desc: '主页签到卡片、连续签到统计与 /checkin 接口' },
+    { key: 'trainings', label: '训练题单', desc: '题单列表、题单详情与学生创建题单' },
+    { key: 'contests', label: '比赛', desc: '比赛列表、比赛详情与发布时间规则' },
+    { key: 'discussions', label: '讨论区', desc: '讨论列表、发帖与回复' },
+    { key: 'articles', label: '文章广场', desc: '文章列表、详情与投稿' },
+];
+
+function defaultSettings() {
+    return {
+        features: { checkin: true, trainings: true, contests: true, discussions: true, articles: true },
+        announcement: { items: [], note: '' },
+    };
+}
+
+async function loadSettings() {
+    try {
+        const data = await api('/settings');
+        if (data && typeof data === 'object') state.settings = data;
+    } catch (err) {
+        if (!state.settings) state.settings = defaultSettings();
+    }
+    if (state.panel === 'settings') renderSettings();
+}
+
+function announcementRowHtml(text, link) {
+    return '<div class="announcement-row" data-ann-row>' +
+        '<input type="text" class="ann-text" maxlength="100" placeholder="公告文字" value="' + esc(text || '') + '" />' +
+        '<input type="text" class="ann-link" maxlength="200" placeholder="链接（可选）：#/problems 或 https://…" value="' + esc(link || '') + '" />' +
+        '<button type="button" class="ann-del" data-ann-del title="删除公告">×</button>' +
+        '</div>';
+}
+
+function renderSettings() {
+    const s = state.settings || defaultSettings();
+    const features = s.features || {};
+    const wrap = document.getElementById('featureSwitches');
+    if (wrap) {
+        wrap.innerHTML = FEATURE_META.map(function (f) {
+            const on = features[f.key] !== false;
+            return '<div class="switch-row">' +
+                '<div class="switch-info"><div class="switch-name">' + esc(f.label) + '</div><div class="switch-desc">' + esc(f.desc) + '</div></div>' +
+                '<label class="switch"><input type="checkbox" data-feature="' + f.key + '"' + (on ? ' checked' : '') + ' /><span class="switch-track"></span></label>' +
+                '</div>';
+        }).join('');
+    }
+    const noteEl = document.getElementById('announcementNote');
+    if (noteEl) noteEl.value = (s.announcement && s.announcement.note) || '';
+    const rows = document.getElementById('announcementRows');
+    if (rows) {
+        const items = (s.announcement && Array.isArray(s.announcement.items)) ? s.announcement.items : [];
+        rows.innerHTML = items.map(function (it) { return announcementRowHtml(it.text, it.link); }).join('');
+    }
+}
+
+async function saveSettings() {
+    const features = {};
+    $$('#featureSwitches [data-feature]').forEach(function (cb) {
+        features[cb.dataset.feature] = !!cb.checked;
+    });
+    const items = [];
+    let invalidLink = '';
+    $$('#announcementRows [data-ann-row]').forEach(function (row) {
+        const text = row.querySelector('.ann-text').value.trim();
+        const link = row.querySelector('.ann-link').value.trim();
+        if (!text) return;
+        if (link && !/^(#\/|https?:\/\/)/.test(link)) invalidLink = link;
+        items.push({ text: text, link: link });
+    });
+    if (invalidLink) return toast('公告链接需以 #/、http:// 或 https:// 开头', 'error');
+    const note = ($('#announcementNote') && $('#announcementNote').value.trim()) || '';
+
+    const btn = document.getElementById('saveSettingsBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+    try {
+        const res = await api('/settings', {
+            method: 'POST',
+            body: JSON.stringify({ features: features, announcement: { items: items, note: note } }),
+        });
+        if (res && typeof res === 'object') state.settings = res;
+        renderSettings();
+        toast('设置已保存', 'success');
+    } catch (err) {
+        toast(err.message || '保存失败', 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '保存设置'; }
     }
 }
 
@@ -1820,12 +2705,48 @@ function bindEvents() {
     // 表单
     const createUserForm = document.getElementById('createUserForm');
     if (createUserForm) createUserForm.addEventListener('submit', handleCreateUser);
-    const addProblemForm = document.getElementById('addProblemForm');
-    if (addProblemForm) addProblemForm.addEventListener('submit', handleAddProblem);
     const addTagForm = document.getElementById('addTagForm');
     if (addTagForm) addTagForm.addEventListener('submit', handleAddTag);
 
-    // 动态按钮（封禁 / 删除题目 / 删除标签）
+    // 题目编辑器入口
+    const newProblemBtn = document.getElementById('newProblemBtn');
+    if (newProblemBtn) newProblemBtn.addEventListener('click', function () { openProblemEditor('create'); });
+
+    // 内容管理
+    const contentTabs = document.getElementById('contentTabs');
+    if (contentTabs) {
+        contentTabs.addEventListener('click', function (e) {
+            const btn = e.target.closest('.content-tab');
+            if (!btn) return;
+            state.contentTab = btn.dataset.contentTab;
+            renderContent();
+        });
+    }
+    const refreshContentBtn = document.getElementById('refreshContentBtn');
+    if (refreshContentBtn) refreshContentBtn.addEventListener('click', function () {
+        loadContent().then(function () { toast('内容已刷新', 'success'); });
+    });
+    const newContestAdminBtn = document.getElementById('newContestAdminBtn');
+    if (newContestAdminBtn) newContestAdminBtn.addEventListener('click', function () {
+        openContentEdit('contests', null);
+    });
+
+    // 系统设置
+    const saveSettingsBtn = document.getElementById('saveSettingsBtn');
+    if (saveSettingsBtn) saveSettingsBtn.addEventListener('click', saveSettings);
+    const resetSettingsBtn = document.getElementById('resetSettingsBtn');
+    if (resetSettingsBtn) resetSettingsBtn.addEventListener('click', function () {
+        loadSettings().then(function () { toast('已还原为当前已保存的设置', 'info'); });
+    });
+    const addAnnouncementBtn = document.getElementById('addAnnouncementBtn');
+    if (addAnnouncementBtn) addAnnouncementBtn.addEventListener('click', function () {
+        const rows = document.getElementById('announcementRows');
+        if (!rows) return;
+        if (rows.children.length >= 12) return toast('公告条目最多 12 条', 'error');
+        rows.insertAdjacentHTML('beforeend', announcementRowHtml('', ''));
+    });
+
+    // 动态按钮（封禁 / 题目 / 标签 / 内容管理 / 公告）
     document.addEventListener('click', function (e) {
         const target = e.target;
         if (!target || !target.closest) return;
@@ -1833,6 +2754,11 @@ function bindEvents() {
         if (banBtn) {
             const u = state.users.find(function (x) { return x.id === Number(banBtn.dataset.banUser); });
             if (u) toggleBan(u);
+            return;
+        }
+        const editProbBtn = target.closest('[data-edit-problem]');
+        if (editProbBtn) {
+            openProblemEditor('edit', Number(editProbBtn.dataset.editProblem));
             return;
         }
         const probBtn = target.closest('[data-del-problem]');
@@ -1843,6 +2769,36 @@ function bindEvents() {
         const tagBtn = target.closest('[data-del-tag]');
         if (tagBtn) {
             handleDeleteTag(tagBtn.dataset.delTag);
+            return;
+        }
+        const contentPinBtn = target.closest('[data-content-pin]');
+        if (contentPinBtn) {
+            toggleContentPin(state.contentTab, Number(contentPinBtn.dataset.contentPin));
+            return;
+        }
+        const contentDelBtn = target.closest('[data-content-del]');
+        if (contentDelBtn) {
+            deleteContent(state.contentTab, Number(contentDelBtn.dataset.contentDel));
+            return;
+        }
+        const contentEditBtn = target.closest('[data-content-edit]');
+        if (contentEditBtn) {
+            const id = Number(contentEditBtn.dataset.contentEdit);
+            const item = (state.content[state.contentTab] || []).find(function (x) { return x.id === id; });
+            if (item) openContentEdit(state.contentTab, item);
+            return;
+        }
+        const contentRepliesBtn = target.closest('[data-content-replies]');
+        if (contentRepliesBtn) {
+            const id = Number(contentRepliesBtn.dataset.contentReplies);
+            const item = (state.content.discussions || []).find(function (x) { return x.id === id; });
+            if (item) openDiscussionReplies(item);
+            return;
+        }
+        const annDelBtn = target.closest('[data-ann-del]');
+        if (annDelBtn) {
+            const row = annDelBtn.closest('[data-ann-row]');
+            if (row) row.remove();
         }
     });
 }
