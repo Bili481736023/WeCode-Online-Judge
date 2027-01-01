@@ -36,6 +36,8 @@ async function handleRoute() {
         return;
     }
 
+    document.body.classList.toggle('on-detail', name === 'problem');
+
     switch (name) {
         case 'login':
         case 'register':
@@ -63,7 +65,7 @@ async function handleRoute() {
     }
 
     renderNav();
-    window.scrollTo({ top: 0 });
+    if (name !== 'problem') window.scrollTo({ top: 0 });
 }
 
 export function initRouter() {

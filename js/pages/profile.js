@@ -9,10 +9,10 @@ const FAILED_STATUSES = new Set([
 ]);
 
 function statusMeta(status) {
-    if (status === 'Accepted') return { cls: 'accepted', icon: 'icon-ac.svg' };
-    if (status === 'Time Limit Exceeded') return { cls: 'pending', icon: 'icon-pending.svg' };
-    if (FAILED_STATUSES.has(status)) return { cls: 'wrong', icon: 'icon-wa.svg' };
-    return { cls: 'pending', icon: 'icon-pending.svg' };
+    if (status === 'Accepted') return { cls: 'accepted' };
+    if (status === 'Time Limit Exceeded') return { cls: 'pending' };
+    if (FAILED_STATUSES.has(status)) return { cls: 'wrong' };
+    return { cls: 'pending' };
 }
 
 export async function renderProfile() {
@@ -43,20 +43,20 @@ export async function renderProfile() {
 
         statsGrid.innerHTML = `
             <div class="stat-item">
-                <div class="stat-ico"><img src="assets/icons/icon-problems.svg" alt="" /></div>
-                <div class="number blue">${total}</div><div class="label">总题目</div>
+                <div class="label">总题目</div>
+                <div class="number blue">${total}</div>
             </div>
             <div class="stat-item">
-                <div class="stat-ico"><img src="assets/icons/icon-ac.svg" alt="" /></div>
-                <div class="number green">${solved}</div><div class="label">已通过</div>
+                <div class="label">已通过</div>
+                <div class="number green">${solved}</div>
             </div>
             <div class="stat-item">
-                <div class="stat-ico"><img src="assets/icons/icon-pending.svg" alt="" /></div>
-                <div class="number orange">${trying}</div><div class="label">尝试中</div>
+                <div class="label">尝试中</div>
+                <div class="number orange">${trying}</div>
             </div>
             <div class="stat-item">
-                <div class="stat-ico"><img src="assets/icons/icon-submit.svg" alt="" /></div>
-                <div class="number">${pct}%</div><div class="label">完成率</div>
+                <div class="label">完成率</div>
+                <div class="number">${pct}%</div>
             </div>
         `;
         if (progressBar) progressBar.style.width = `${pct}%`;
@@ -64,12 +64,7 @@ export async function renderProfile() {
 
         const recent = submissions.slice(-5).reverse();
         if (!recent.length) {
-            recentDiv.innerHTML = `
-                <div class="recent-empty">
-                    <img src="assets/icons/icon-history.svg" alt="" />
-                    <span>暂无提交记录，去做第一道题吧。</span>
-                </div>
-            `;
+            recentDiv.innerHTML = '<div class="recent-empty">暂无提交记录，去做第一道题吧。</div>';
             return;
         }
         recentDiv.innerHTML = recent.map(s => {
@@ -77,16 +72,14 @@ export async function renderProfile() {
             return `
                 <div class="recent-row">
                     <span class="recent-row-left">
-                        ${escapeHtml(s.problemTitle || '#' + s.problemId)}
-                        <span class="status-badge ${meta.cls}">
-                            <img src="assets/icons/${meta.icon}" alt="" />${escapeHtml(s.status || '')}
-                        </span>
+                        <span class="recent-title">${escapeHtml(s.problemTitle || '#' + s.problemId)}</span>
+                        <span class="status-badge ${meta.cls}">${escapeHtml(s.status || '')}</span>
                     </span>
                     <span class="recent-time">${escapeHtml(formatTime(s.createdAt))}</span>
                 </div>
             `;
         }).join('');
     } catch (err) {
-        statsGrid.innerHTML = emptyHtml('加载失败', err.message, 'icon-wa.svg');
+        statsGrid.innerHTML = emptyHtml('加载失败', err.message);
     }
 }
